@@ -158,32 +158,39 @@ export function desktopTransfers(client: Client, owner: string) {
     }
   }
 
+  async function download(request: Omit<Download, "direction">, signal?: AbortSignal, expected?: ResourceRef) {
+    signal?.throwIfAborted();
+    if (expected && expected.lifetime <= BigInt(Date.now())) fail(E.ERR_RESOURCE_NOT_FOUND);
+    const { ref } = await client.prepare(owner, { ...request, direction: "download" }, signal);
+    try {
+      if (ref.owner !== owner || ref.purpose !== request.purpose || ref.length > BigInt(maxBytes)) fail(E.ERR_CONFLICT);
+      // A stable history selector may now resolve to different bytes.
+      // Compare before opening the stream or consuming its transfer.
+      if (expected) {
+        if (expected.lifetime <= BigInt(Date.now())) fail(E.ERR_RESOURCE_NOT_FOUND);
+        if (ref.length !== expected.length || ref.mediaType !== expected.mediaType
+          || !Buffer.from(ref.digest).equals(expected.digest)) fail(E.ERR_CONFLICT);
+      }
+      const bytes = await client.download(ref, undefined, signal);
+      await verifiedCommit(client, ref, bytes, signal);
+      return { ref, bytes };
+    } catch (error) {
+      await client.abort(ref).catch(() => {});
+      throw error;
+    }
+  }
+
   return {
     upload,
+    download,
     threadFile(thread: ThreadKey, name: string, bytes: Uint8Array, signal?: AbortSignal) {
       return upload({ purpose: "threadFile", target: { kind: "thread", thread }, name, mediaType: THREAD_FILE_MIME }, bytes, signal);
     },
     async transcriptMedia(thread: ThreadKey, turnId: string, reference: ResourceRef, signal?: AbortSignal) {
       if (reference.owner !== owner || reference.purpose !== "transcriptMedia") fail();
-      const result = await this.download({
+      return download({
         purpose: "transcriptMedia", target: { kind: "thread", thread }, selector: { turnId, itemId: reference.transferId },
-      }, signal);
-      if (result.ref.length !== reference.length || result.ref.mediaType !== reference.mediaType
-        || !Buffer.from(result.ref.digest).equals(reference.digest)) fail(E.ERR_CONFLICT);
-      return result;
-    },
-    async download(request: Omit<Download, "direction">, signal?: AbortSignal) {
-      signal?.throwIfAborted();
-      const { ref } = await client.prepare(owner, { ...request, direction: "download" }, signal);
-      try {
-        if (ref.owner !== owner || ref.purpose !== request.purpose || ref.length > BigInt(maxBytes)) fail(E.ERR_CONFLICT);
-        const bytes = await client.download(ref, undefined, signal);
-        await verifiedCommit(client, ref, bytes, signal);
-        return { ref, bytes };
-      } catch (error) {
-        await client.abort(ref).catch(() => {});
-        throw error;
-      }
+      }, signal, reference);
     },
   };
 }

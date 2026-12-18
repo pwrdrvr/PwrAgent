@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import type { AppServerReadThreadResponse, AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerBackendKind, AppServerReadThreadResponse, AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import type { ReplayCursor, ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import type { ReplayCursor, ResourceRef, ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { historySegments, type HistorySegment, type HistorySnapshot } from "../app-server/pwf3-history-projection";
@@ -54,6 +54,33 @@ async function pending<T>(read: Promise<T>, signal: AbortSignal) {
   }
 }
 
+// A history lookup and its continuations can race other RPCs on a cold
+// index. Share the provider walk, but let each caller cancel independently.
+function concurrentCaptures() {
+  const active = new Map<string, {
+    controller: AbortController;
+    result: Promise<HistorySnapshot | undefined>;
+    readers: number;
+  }>();
+  return async (key: string, signal: AbortSignal, build: (signal: AbortSignal) => Promise<HistorySnapshot | undefined>) => {
+    let entry = active.get(key);
+    if (!entry) {
+      const controller = new AbortController();
+      entry = { controller, result: build(controller.signal), readers: 0 };
+      active.set(key, entry);
+    }
+    entry.readers++;
+    try {
+      return await pending(entry.result, signal);
+    } finally {
+      if (--entry.readers === 0) {
+        active.delete(key);
+        entry.controller.abort();
+      }
+    }
+  };
+}
+
 async function* projectMembers(projectKey: string, signal: AbortSignal) {
   const index = await loadLocalNavigationQueryIndex({ callerReason: "pwf3-navigation", reuseSettledLive: true, signal });
   for (const row of index.threads) {
@@ -63,8 +90,9 @@ async function* projectMembers(projectKey: string, signal: AbortSignal) {
 }
 
 export function createDesktopHistoryAdapter(options: Options): NonNullable<NativeHost["historySearch"]> {
-  // Bound retained indexes across all viewer sessions. Search scans many
-  // threads, so it must not evict a reader's active history continuation.
+  // Bound retained indexes across all viewer sessions. A project scan must
+  // not evict active thread history or share a project-only authorization.
+  const share = concurrentCaptures();
   const cache = new Map<string, { view: HistorySnapshot; bytes: number; expires: number }>();
   const budget = 32 * 1024 * 1024;
   let retained = 0;
@@ -81,8 +109,8 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
       if (!isAppServerBackendKind(backend) || !visible()) return;
       const snapshot = { ...options.cursor(thread) };
       const media = history && options.media?.canRead(viewer, thread) ? options.media : undefined;
-      const key = JSON.stringify([viewer, backend, threadId, !!media]);
-      const cached = history && cache.get(key);
+      const key = projectKey === undefined ? JSON.stringify([viewer, backend, threadId, !!media]) : undefined;
+      const cached = key && cache.get(key);
       if (cached) {
         remove(key);
         const previous = cached.view.snapshot;
@@ -92,6 +120,19 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
           return cached.view;
         }
       }
+      const build = (signal: AbortSignal) => read({ backend, threadId }, snapshot, signal, visible, media, key);
+      if (!key) return build(signal);
+      const result = await share(JSON.stringify([key, String(snapshot.epoch), String(snapshot.seq)]), signal, build);
+      signal.throwIfAborted();
+      if (!visible() || (media && !media.canRead(viewer, thread))) return;
+      const latest = options.cursor(thread);
+      if (snapshot.epoch !== latest.epoch || snapshot.seq !== latest.seq) conflict();
+      return result;
+    }
+
+    async function read(thread: { backend: AppServerBackendKind; threadId: string }, snapshot: ReplayCursor,
+      signal: AbortSignal, visible: () => boolean, media: Options["media"], key?: string) {
+      const { backend, threadId } = thread;
       let expires = Date.now() + 300000;
       const pages: AppServerThreadEntry[][] = [];
       const seen = new Set<string>();
@@ -114,6 +155,7 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
       } while (before);
 
       const resolve = media?.capture(viewer, thread);
+      const images = new Map<string, Map<string, ResourceRef | undefined>>();
       const grouped = new Map<string, HistorySegment[]>();
       for (const page of pages.reverse()) {
         for (const entry of page) {
@@ -133,7 +175,15 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
             for (const [index, image] of replayImages(entry).entries()) {
               signal.throwIfAborted();
               if (!visible() || !media.canRead(viewer, thread)) return;
-              const ref = await pending(resolve(id, entry.id, index, image.url), signal);
+              // Messaging de-duplicates screenshots by URL within a turn.
+              // Reuse the first selector so assistantReply sees one identity
+              // even when the same image appears in several tool details.
+              let refs = images.get(id);
+              if (!refs) images.set(id, refs = new Map());
+              if (!refs.has(image.url)) {
+                refs.set(image.url, await pending(resolve(id, entry.id, index, image.url), signal));
+              }
+              const ref = refs.get(image.url);
               if (!ref) continue;
               expires = Math.min(expires, Number(ref.lifetime));
               items.push({ ...primary, offset: offset + index + 1, content: ref });
@@ -163,7 +213,7 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
         indexOf: (turnId: string) => positions.get(turnId) ?? -1,
         at: (index: number) => turns[index]!,
       };
-      if (history && bytes <= budget) {
+      if (key && bytes <= budget) {
         remove(key);
         while (retained + bytes > budget || cache.size >= 16) remove(cache.keys().next().value!);
         cache.set(key, { view, bytes, expires });

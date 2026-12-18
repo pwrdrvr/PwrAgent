@@ -384,6 +384,7 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
     work: CommandWork;
     thread: ThreadKey;
     queuedCommand: boolean;
+    observed: boolean;
     timer: NodeJS.Timeout;
   }>();
   let unsubscribe: (() => void) | undefined;
@@ -395,18 +396,25 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
       unsubscribe = undefined;
     }
   }
-  return (work: CommandWork, thread: ThreadKey, queuedCommand: boolean) => {
+  return async <T extends { status: string }>(work: CommandWork, thread: ThreadKey, queuedCommand: boolean,
+    submit: () => Promise<T>): Promise<T> => {
     unsubscribe ??= registry.onEvent(({ backend, federationTarget, notification }) => {
       if (federationTarget || notification.method !== "thread/turnQueue/updated") return;
       const { queueEntryId, threadId, status, turnId, terminalStatus } = notification.params;
       if (typeof queueEntryId !== "string") return;
       const item = pending.get(queueEntryId);
       if (!item || backend !== item.thread.backend || threadId !== item.thread.threadId) return;
+      item.observed = true;
       const result = item.queuedCommand ? { queueEntryId } : turnId ? { turnId } : undefined;
       try {
         if (status === "started" && turnId) {
           update(item.work, { state: "dispatched", result });
-        } else if (status === "failed" || status === "cancelled" || status === "terminal") {
+        } else if (status === "failed") {
+          // As in DurableTurnRequestService, a lost submission ACK cannot
+          // establish a provider outcome. Preserve any confirmed start.
+          const receipt = update(item.work, { state: "uncertain" });
+          if (receipt.state !== "dispatched") forget(queueEntryId);
+        } else if (status === "cancelled" || status === "terminal") {
           // An availability transition (idle, notLoaded) is not a provider outcome.
           const outcome = status !== "terminal" ? status
             : terminalStatus === "turn/cancelled" || terminalStatus === "cancelled" ? "cancelled"
@@ -422,8 +430,18 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
       }
     });
     const timer = setTimeout(() => forget(work.workId), DURABLE_TURN_REQUEST_RETENTION_MS).unref();
-    pending.set(work.workId, { work, thread, queuedCommand, timer });
-    return () => forget(work.workId);
+    const item = { work, thread, queuedCommand, observed: false, timer };
+    pending.set(work.workId, item);
+    try {
+      const result = await submit();
+      if (result.status === "busy") forget(work.workId);
+      return result;
+    } catch (error) {
+      // Validation may throw before enqueue. Conversely an overlay write can
+      // throw after admission, when the registry still owns the queued work.
+      if (!item.observed) forget(work.workId);
+      throw error;
+    }
   };
 }
 
@@ -509,22 +527,20 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       const items = await input(context, target, message);
       const turnInputSource = source(context);
       const origin: "manual" | "automation" = turnInputSource === "federation" ? "manual" : "automation";
-      const stop = track(work, target, false);
       if (message.queuePolicy === "reject") {
         // The idle path forwards the queue entry directly, unlike submitTurn
         // which translates queueEntryId and takes the source separately.
         const entry = { ...target, input: items, origin, id: work.workId, turnInputSource };
-        const result = await registry.submitTurnIfIdle(entry);
-        if (result.status === "busy") {
-          stop();
-          return failed;
-        }
+        const result = await track(work, target, false, () => registry.submitTurnIfIdle(entry));
+        if (result.status === "busy") return failed;
         if (turnInputSource === "federation") {
           await registry.unsnoozeThreadAndAncestorsOnOperatorReply(target.backend, target.threadId);
         }
         return { state: "dispatched", result: { turnId: result.turnId } };
       }
-      const result = await registry.submitTurn({ ...target, input: items, origin, queueEntryId: work.workId }, turnInputSource);
+      const result = await track(work, target, false, () => registry.submitTurn({
+        ...target, input: items, origin, queueEntryId: work.workId,
+      }, turnInputSource));
       return result.status === "queued" ? { state: "accepted" }
         : { state: "dispatched", result: { turnId: result.turnId } };
     },
@@ -532,10 +548,9 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
       const target = local(thread);
       const items = await input(context, target, message);
       const turnInputSource = source(context);
-      track(work, target, true);
-      const result = await registry.submitTurn({
+      const result = await track(work, target, true, () => registry.submitTurn({
         ...target, input: items, origin: turnInputSource === "federation" ? "manual" : "automation", queueEntryId: work.workId,
-      }, turnInputSource);
+      }, turnInputSource));
       return { state: result.status === "queued" ? "accepted" : "dispatched", result: { queueEntryId: result.entry.id } };
     },
     async turnSteer(thread, message, context, work) {

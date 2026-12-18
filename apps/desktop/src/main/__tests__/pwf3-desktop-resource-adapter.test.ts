@@ -142,3 +142,21 @@ it("reads replay file URLs through bounded transcript validation", async () => {
   image.url = "https://example.com/image.png";
   await expect(resources.download!(request, "viewer")).rejects.toThrow();
 });
+
+it.each(["expired", "replaced"] as const)("does not transfer or commit %s history media", async state => {
+  const ref = {
+    owner: "owner", transferId: "fresh", name: "image", mediaType: "image/png", purpose: "transcriptMedia" as const,
+    digest: hash(data), length: BigInt(data.length), lifetime: BigInt(Date.now() + 60000),
+  };
+  const client = {
+    prepare: vi.fn().mockResolvedValue({ ref }), abort: vi.fn().mockResolvedValue(undefined), upload: vi.fn(),
+    download: vi.fn().mockResolvedValue(data), commit: vi.fn().mockResolvedValue(ref),
+  };
+  const stale = { ...ref, transferId: "selector", ...(state === "expired" ? { lifetime: 1n } : { digest: hash(Buffer.from("old")) }) };
+  const result = desktopTransfers(client, "owner").transcriptMedia(target.thread, "turn", stale);
+  await expect(result).rejects.toMatchObject({ code: state === "expired" ? E.ERR_RESOURCE_NOT_FOUND : E.ERR_CONFLICT });
+  expect(client.prepare).toHaveBeenCalledTimes(state === "expired" ? 0 : 1);
+  expect(client.abort).toHaveBeenCalledTimes(state === "expired" ? 0 : 1);
+  expect(client.download).not.toHaveBeenCalled();
+  expect(client.commit).not.toHaveBeenCalled();
+});

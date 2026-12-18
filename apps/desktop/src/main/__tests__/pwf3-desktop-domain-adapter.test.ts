@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { commandHash } from "@pwragent/owner-core/pwf3-command-receipts";
+import { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
 import { FEDERATION_CAPABILITIES } from "@pwragent/shared/contracts/federation";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { commands, queries, PeerRole, type Dispatch, type DomainRead } from "@pwragent/shared/contracts/pwf3-registry";
@@ -226,8 +227,8 @@ it.each(["terminal", "failed", "cancelled"] as const)("persists queue progress t
   expect(admission.state).toBe("accepted");
   const emit = (event: typeof status | "started", threadId = target.threadId) => listener({
     backend: "codex", notification: { method: "thread/turnQueue/updated", params: {
-      threadId, origin: "manual", queueEntryId: admission.queueEntryId!, status: event, turnId: "turn",
-      terminalStatus: "turn/completed",
+      threadId, origin: "manual", queueEntryId: admission.queueEntryId!, status: event === "failed" ? "terminal" : event,
+      turnId: "turn", terminalStatus: event === "failed" ? "turn/failed" : "turn/completed",
     } },
   });
   const measured = await measureSqliteWrites(async () => {
@@ -276,4 +277,56 @@ it("keeps terminal delivery ahead of a late admission acknowledgement", async ()
   } as unknown as Registry;
   const owner = profile()({ registry });
   expect(await owner.dispatch(await start("queue"), context)).toMatchObject({ state: "completed", outcome: "cancelled" });
+});
+
+it("does not report a terminal failure when submission loses the provider ACK", async () => {
+  let listener!: Parameters<Registry["onEvent"]>[0];
+  const startTurn = vi.fn(async () => { throw new Error("Connection closed before ACK"); });
+  const queue = new ThreadTurnQueue({
+    startTurn,
+    async onLifecycle(event) {
+      if (event.type !== "failed") return;
+      const { backend, threadId, origin, id } = event.entry;
+      await listener({ backend, notification: { method: "thread/turnQueue/updated", params: {
+        threadId, origin, queueEntryId: id, status: "failed", errorMessage: event.error.message,
+      } } });
+    },
+  });
+  const registry = {
+    onEvent(fn: typeof listener) { listener = fn; return vi.fn(); },
+    submitTurnIfIdle: (entry: Parameters<ThreadTurnQueue["submitIfIdle"]>[0]) => queue.submitIfIdle(entry),
+  } as unknown as Registry;
+  const owner = profile()({ registry });
+  const request = await start("reject");
+  const receipt = await owner.dispatch(request, context);
+  expect(receipt.state).toBe("uncertain");
+  expect(receipt.outcome).toBeUndefined();
+  expect(await owner.dispatch(request, context)).toEqual(receipt);
+  expect(startTurn).toHaveBeenCalledOnce();
+});
+
+it.each([false, true])("keeps a listener after a submit exception only for observed work (queued=%s)", async queued => {
+  const stop = vi.fn();
+  let listener!: Parameters<Registry["onEvent"]>[0];
+  const emit = (queueEntryId: string, status: "queued" | "cancelled") => listener({
+    backend: "codex", notification: { method: "thread/turnQueue/updated", params: {
+      threadId: target.threadId, queueEntryId, status, origin: "manual",
+    } },
+  });
+  const registry = {
+    onEvent(fn: typeof listener) { listener = fn; return stop; },
+    async submitTurn({ queueEntryId }: { queueEntryId: string }) {
+      if (queued) await emit(queueEntryId, "queued");
+      throw new Error(queued ? "Overlay update failed after enqueue" : "Thread locked");
+    },
+  } as unknown as Registry;
+  const owner = profile()({ registry });
+  const request = await start("queue");
+  const admission = await owner.dispatch(request, context);
+  if (queued) {
+    expect(stop).not.toHaveBeenCalled();
+    await emit(admission.queueEntryId!, "cancelled");
+    expect(await owner.dispatch(request, context)).toMatchObject({ state: "completed", outcome: "cancelled" });
+  }
+  expect(stop).toHaveBeenCalledOnce();
 });
