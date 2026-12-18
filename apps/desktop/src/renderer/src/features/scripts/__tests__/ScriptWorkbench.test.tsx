@@ -16,14 +16,29 @@ const button = (name: string | RegExp) => screen.getByRole("button", { name });
 const tab = (name: string) => fireEvent.click(screen.getByRole("tab", { name }));
 const enter = (name: string, value: string) => fireEvent.change(screen.getByLabelText(name), { target: { value } });
 
-function mount(options: { stale?: boolean; denied?: boolean; quarantine?: boolean; historical?: boolean } = {}) {
+function mount(options: {
+  stale?: boolean; denied?: boolean; quarantine?: boolean; historical?: boolean;
+  noSdk?: boolean; digestOnly?: boolean; revoke?: string; connector?: boolean;
+} = {}) {
   const close = vi.fn();
+  const operations = ["script_get", "script_list", "script_run", "script_test", "script_upsert", "script_restore", "script_history"];
+  if (!options.noSdk) operations.push("script_sdk");
+  let revoked = false;
+  const selected = options.connector ? { ...item, capabilities: { tools: ["call_mcp_tool"], connectorGrants: [
+    { connectionId: "cal", toolName: "events", schemaRevision: "script-v1:" + "f".repeat(64) },
+  ] } } : item;
   const api = vi.fn(async (r: ScriptWorkbenchRequest): Promise<ScriptWorkbenchResponse> => {
+    if (options.revoke === r.op) {
+      revoked = true;
+      return { op: "error", code: "denied", message: "Read denied" };
+    }
     switch (r.op) {
+      case "access": return { op: "access", access: { mode: "default", canShare: true, operations } };
+      case "history": return { op: "history", items: [{ ...item, active: false }] };
       case "list": return { op: "list", items: [item] };
-      case "get": return options.denied ? { op: "error", code: "denied", message: "Owner denied" }
-        : { op: "get", item, source, head: options.historical ? 3 : 2, quarantined: !!options.quarantine };
-      case "sdk": return { op: "sdk", access: { mode: "default", tools: ["get_forge_status"], operations: ["script_get", "script_run", "script_upsert"],
+      case "get": return options.denied || revoked ? { op: "error", code: "denied", message: "Owner denied" }
+        : { op: "get", item: selected, source, head: options.historical ? 3 : 2, quarantined: !!options.quarantine };
+      case "sdk": return options.noSdk ? { op: "error", code: "denied", message: "No SDK" } : { op: "sdk", access: { mode: "default", tools: ["get_forge_status"], operations,
         canShare: true, connectors: [{ name: "Calendar", connectionId: "cal" }] }, definitions: "type Tool = string" };
       case "connector": return { op: "connector", grants: [{
         connectionId: r.connectionId, toolName: "events", schemaRevision: "script-v1:" + "f".repeat(64),
@@ -34,7 +49,7 @@ function mount(options: { stale?: boolean; denied?: boolean; quarantine?: boolea
         status: r.op === "test" ? "failed" : "succeeded", slug: item.slug, runId: "run", version: item.version,
         toolCallCount: 0, decisionCallCount: 0, agentPromptCount: 0, durationMs: 2, logs: [],
       } };
-      case "services": return { op: "services", result: r.request.op === "rotate"
+      case "services": return { op: "services", workspace: "workspaceA", result: r.request.op === "rotate"
         ? { op: "rotate", token: "show-only-once", api: endpoint }
         : r.request.op === "inspect" ? { op: "inspect", object: { ...object, state: { n: 42 } } }
         : { op: "list", apis: [endpoint], objects: [object] } };
@@ -43,7 +58,7 @@ function mount(options: { stale?: boolean; denied?: boolean; quarantine?: boolea
   });
   const object = { key: "sample", version: 1, bytes: 8, updatedAt: 1 };
   const endpoint = { id: "sample", action: "echo", createdAt: 1, url: "http://localhost", revision: item.revision, enabled: true };
-  render(<ScriptWorkbench desktopApi={{} as DesktopApi} api={api} pin={pin} close={close} />);
+  render(<ScriptWorkbench desktopApi={{} as DesktopApi} api={api} pin={options.digestOnly ? { ...pin, version: undefined } : pin} close={close} />);
   return { close, api };
 }
 
@@ -126,7 +141,7 @@ it("inspects the exact object without offering destruction to an Agent lacking s
   tab("Services");
   fireEvent.click(await screen.findByRole("button", { name: "Inspect" }));
   await screen.findByText(/"n": 42/);
-  expect(api).toHaveBeenCalledWith({ actor, op: "services", request: {
+  expect(api).toHaveBeenCalledWith({ actor, op: "services", workspace: "workspaceA", request: {
     op: "inspect", key: "sample", slug: item.slug, scope: item.scope, revision: item.revision,
   } });
   expect(button("Destroy object").hasAttribute("disabled")).toBe(true);
@@ -160,4 +175,91 @@ it("discovers only the selected connector and stages both grants and the exact s
     connectorGrants: [{ connectionId: "cal", toolName: "events", schemaRevision: "script-v1:" + "f".repeat(64) }],
   });
   expect(api.mock.calls.some(([r]) => r.op === "publish")).toBe(false);
+});
+
+it("sends an exact revision without inventing a workflow version", async () => {
+  const { api } = mount({ digestOnly: true });
+  await screen.findByDisplayValue(source);
+  expect(api.mock.calls.find(([r]) => r.op === "get")?.[0]).toEqual({
+    op: "get", actor, target: { slug: "echo", scope: "agent", revision: item.revision, sourceHash: item.sourceHash },
+  });
+  expect(screen.queryByText(/vundefined/)).toBeNull();
+});
+
+it.each(["Runs", "Services", "Versions"])("clears source when %s discovers a revoked owner", async name => {
+  mount({ revoke: name === "Runs" ? "runs" : name === "Versions" ? "history" : "services" });
+  await screen.findByDisplayValue(source);
+  tab(name);
+  await screen.findByText(/Source hidden/);
+  expect(screen.queryByRole("tab", { name: "Source" })).toBeNull();
+  expect(screen.queryByDisplayValue(source)).toBeNull();
+});
+
+it("uses operation grants for runs and deletion when SDK discovery is denied", async () => {
+  mount({ noSdk: true });
+  await screen.findByDisplayValue(source);
+  tab("Test");
+  expect(button("Review live run").hasAttribute("disabled")).toBe(false);
+  tab("Services");
+  expect((await screen.findByRole("button", { name: "Destroy object" })).hasAttribute("disabled")).toBe(true);
+});
+
+it("allows a new destination after a slug collision without discarding source", async () => {
+  const { api } = mount({ stale: true });
+  await screen.findByDisplayValue(source);
+  fireEvent.click(button("New script"));
+  enter("Slug", "echo");
+  enter("JavaScript source", "unpublished source");
+  fireEvent.click(button("Review publish"));
+  fireEvent.click(button("Publish"));
+  await screen.findByText("Another publication");
+  expect(button("Review publish").hasAttribute("disabled")).toBe(true);
+  enter("Slug", "fresh");
+  expect(button("Review publish").hasAttribute("disabled")).toBe(false);
+  fireEvent.click(button("Review publish"));
+  fireEvent.click(button("Publish"));
+  await waitFor(() => expect(api).toHaveBeenCalledWith(expect.objectContaining({
+    op: "publish", expectedVersion: 0, draft: expect.objectContaining({ slug: "fresh", source: "unpublished source" }),
+  })));
+});
+
+it("discloses runtime inference and unavailable connectors before a live run", async () => {
+  mount({ connector: true });
+  await screen.findByDisplayValue(source);
+  tab("Test");
+  fireEvent.click(button("Review live run"));
+  const sheet = within(screen.getByRole("dialog", { name: "Run echo" }));
+  expect(sheet.getByText(/inference adapter.*runtime/i)).toBeTruthy();
+  expect(sheet.getByText(/connector calls are unavailable/i)).toBeTruthy();
+});
+
+it("warns about token revocation even when restoring an older script without services", async () => {
+  mount({ historical: true });
+  await screen.findByDisplayValue(source);
+  tab("Versions");
+  await screen.findByRole("button", { name: "Open v2" });
+  fireEvent.click(button("Restore v2"));
+  const sheet = within(screen.getByRole("dialog", { name: "Restore echo" }));
+  expect(sheet.getByText(/revokes.*endpoint tokens/i)).toBeTruthy();
+});
+
+it("can retry the same connector and refresh the tool schema", async () => {
+  const { api } = mount();
+  await screen.findByDisplayValue(source);
+  tab("Permissions");
+  fireEvent.click(button("Find tools on Calendar"));
+  await screen.findByText("events");
+  fireEvent.click(button("Find tools on Calendar"));
+  await waitFor(() => expect(api.mock.calls.filter(([r]) => r.op === "connector")).toHaveLength(2));
+});
+
+it("opens retired metadata before selecting a readable revision", async () => {
+  const { api } = mount();
+  await screen.findByDisplayValue(source);
+  fireEvent.click(button("Agent"));
+  enter("Retired script slug", "echo");
+  fireEvent.click(button("Open history"));
+  fireEvent.click(await screen.findByRole("button", { name: "Open v2" }));
+  await screen.findByDisplayValue(source);
+  expect(api.mock.calls.some(([r]) => r.op === "get" && r.target.version === 1)).toBe(false);
 });

@@ -73,11 +73,12 @@ export class ScriptServicesController {
     return { scope, script, project, access, check };
   }
 
-  async manage(actor: Actor, input: ScriptServiceRequest): Promise<ScriptServiceResponse> {
+  async manage(actor: Actor, input: ScriptServiceRequest, expectedProject?: string): Promise<ScriptServiceResponse> {
     const request = scriptServiceRequest(input);
     const { op } = request;
-    if (op === "call") return { op, value: await this.call(actor, request, "owner") };
+    if (op === "call") return { op, value: await this.call(actor, request, "owner", undefined, undefined, this.execute, expectedProject) };
     const { scope, script, access, project, check } = await this.resolve(actor, request, "owner");
+    if (expectedProject !== undefined && project !== expectedProject) throw new Error("Script workspace changed");
     const { store } = this;
     switch (op) {
       case "list": {
@@ -149,12 +150,13 @@ export class ScriptServicesController {
 
   async call(
     actor: Actor, input: Call, surface: ScriptSurface, signal?: AbortSignal,
-    endpoint?: StoredEndpoint, run = this.execute,
+    endpoint?: StoredEndpoint, run = this.execute, expectedProject?: string,
   ): Promise<unknown> {
     const request = scriptServiceRequest(input);
     if (request.op !== "call") throw new Error("Expected script action");
     const { key } = request;
     const { script, scope, project, check } = await this.resolve(actor, request, surface);
+    if (expectedProject !== undefined && project !== expectedProject) throw new Error("Script workspace changed");
     const services = script.manifest.services;
     if (!services) throw new Error("Missing script services");
     const action = validateAction(services, surface, request);

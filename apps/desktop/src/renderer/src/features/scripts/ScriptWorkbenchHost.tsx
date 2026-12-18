@@ -7,7 +7,9 @@ const Workbench = lazy(() => import("./ScriptWorkbench"));
 
 export function ScriptWorkbenchHost({ desktopApi }: { desktopApi: DesktopApi }) {
   const [open, setOpen] = useState<{ pin?: ScriptWorkbenchPin }>();
-  useEffect(() => subscribeScriptWorkbench(pin => setOpen(current => current ?? { pin })), []);
+  useEffect(() => {
+    if (desktopApi.scriptWorkbench) return subscribeScriptWorkbench(pin => setOpen(current => current ?? { pin }));
+  }, [desktopApi.scriptWorkbench]);
   return open && desktopApi.scriptWorkbench ? createPortal(
     <Suspense fallback={null}>
       <Workbench desktopApi={desktopApi} api={desktopApi.scriptWorkbench} pin={open.pin} close={() => setOpen(undefined)} />

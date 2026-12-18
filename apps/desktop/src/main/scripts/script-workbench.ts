@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import type { ScriptData, ScriptManifest, ScriptRunRecord } from "@pwragent/shared/scripts";
 import type {
@@ -24,12 +25,12 @@ type Ports = {
   handle: ScriptHandler;
   host: Pick<DesktopBackendRegistry, "assignedAgents" | "scriptMcpServers" | "desktopScriptTools" | "scriptConnectorTools">;
   locate: (actor: ScriptOwner, operation: ScriptOperation) => Promise<Location>;
-  services: (actor: ScriptOwner, request: import("@pwragent/shared/script-services").ScriptServiceRequest) =>
+  services: (actor: ScriptOwner, request: import("@pwragent/shared/script-services").ScriptServiceRequest, project: string) =>
     Promise<import("@pwragent/shared/script-services").ScriptServiceResponse>;
 };
 
 const operations: Record<ScriptWorkbenchRequest["op"], Operation> = {
-  list: "script_list", get: "script_get", history: "script_history", runs: "script_runs",
+  access: "script_get", list: "script_list", get: "script_get", history: "script_history", runs: "script_runs",
   connector: "script_sdk", sdk: "script_sdk", validate: "script_test", test: "script_test", run: "script_run",
   publish: "script_upsert", copy: "script_copy", restore: "script_restore", delete: "script_delete",
   services: "script_get",
@@ -59,9 +60,10 @@ function publication(manifest: ScriptManifest): ScriptSummary {
 }
 
 function grants(host: Ports["host"], actor: ScriptOwner) {
-  const role = host.assignedAgents?.store.tools(actor);
+  const role = host.assignedAgents?.store.tools(actor, { liveAssignment: true });
   const allowed = role && new Set(role);
-  const permits = (name: string) => !localAgentToolRefusal(name) && (!allowed || allowed.has(name));
+  const permits = (name: string) => !localAgentToolRefusal(name) && (!allowed || (allowed.has(name)
+    && name !== "assigned_agent_upsert" && name !== "assigned_agent_delete"));
   return { allowed, permits };
 }
 
@@ -70,7 +72,7 @@ async function sdk(ports: Ports, actor: ScriptOwner, tool?: string): Promise<Scr
   if (!grants(host, actor).permits("script_sdk")) throw new Denied();
   await ports.locate(actor, "script_get");
   const [catalog, selected] = await Promise.all([
-    host.desktopScriptTools(actor),
+    host.desktopScriptTools(actor, tool ? [tool] : undefined),
     host.scriptMcpServers(actor),
   ]);
   const { access, mode } = await ports.locate(actor, "script_get");
@@ -139,12 +141,14 @@ async function dispatch(ports: Ports, request: ScriptWorkbenchRequest): Promise<
     }) };
   }
   if (operation === "script_sdk") throw new Denied();
-  const { access, project, root } = await ports.locate(actor, operation);
+  const { access, project, root, mode } = await ports.locate(actor, operation);
   const { permits } = grants(host, actor);
   if (!permits(operation) || (["copy", "restore", "delete", "runs", "run", "services"].includes(op) && !permits("script_get"))
     || ((op === "copy" || op === "restore") && !permits("script_upsert"))) throw new Denied();
   const context = { ...actor, transport: "mcp" as const };
   switch (op) {
+    case "access":
+      return { op, access: { mode, canShare: access.canShare, operations: [...new Set(Object.values(operations))].filter(permits) } };
     case "list": {
       const items = registry.list(root, { scope: request.scope, after: request.after }, access);
       return { op, items, next: items.length >= 100 ? items.at(-1)?.slug : undefined };
@@ -214,12 +218,14 @@ async function dispatch(ports: Ports, request: ScriptWorkbenchRequest): Promise<
     }
     case "services": {
       if (!permits("script_run") || (request.request.op === "destroy" && !permits("script_delete"))) throw new Denied();
-      const result = await ports.services(actor, request.request);
+      const workspace = createHash("sha256").update(JSON.stringify([backend, threadId, project])).digest("hex");
+      if (request.request.op !== "list" && request.workspace !== workspace) throw new Denied();
+      const result = await ports.services(actor, request.request, project);
       const live = await ports.locate(actor, "script_get");
       const after = grants(host, actor);
       if (live.project !== project || !after.permits("script_get") || !after.permits("script_run")
         || ("token" in result && !live.access.canShare)) throw new Denied();
-      return { op, result };
+      return { op, workspace, result };
     }
   }
 }
@@ -231,7 +237,7 @@ export async function scriptWorkbench(ports: Ports, request: ScriptWorkbenchRequ
     // Only expose fixed owner diagnostics. Never serialize exceptions, paths, guest input or provider replies.
     const message = error instanceof Error ? error.message : "";
     if (message === "Stale script version") return { op: "error", code: "stale", message: "The published version changed. Compare with the current version before publishing." };
-    if (error instanceof Denied || /assigned role|authorized Agent|Full Access|CAPABILITY_DENIED/.test(message)) {
+    if (error instanceof Denied || /assigned role|authorized Agent|Full Access|CAPABILITY_DENIED|Script workspace changed|Script owner changed|Script access changed/.test(message)) {
       return { op: "error", code: "denied", message: "Access denied. Check the local Agent and its grants." };
     }
     if (message.startsWith("Invalid script capability")) {

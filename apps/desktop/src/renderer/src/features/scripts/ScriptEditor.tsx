@@ -1,8 +1,8 @@
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { parseOpenAIDecisionInputSchema, validateOpenAIDecisionInput } from "@pwragent/shared/openai-decisions";
 import { scriptConnectorGrant } from "@pwragent/shared/script-tools";
 import type { ScriptRunRecord, ScriptConnectorGrant } from "@pwragent/shared/scripts";
-import type { ScriptTarget, ScriptWorkbenchRequest, ScriptWorkbenchResponse, WritableScope } from "@pwragent/shared/script-workbench";
+import type { ScriptOperationAccess, ScriptTarget, ScriptWorkbenchRequest, ScriptWorkbenchResponse, WritableScope } from "@pwragent/shared/script-workbench";
 import { Select } from "../../components/Select";
 import { canWrite, counterExample, definition, fields, json, parseObject, publication, scopeNames, type Detail, type Fields } from "./workbench-model";
 import { Comparison, ConnectorDiscovery, GrantReport, Metadata, Receipt, Runs, SDK, Versions, type Session } from "./ScriptPanels";
@@ -11,13 +11,14 @@ import { offline, useScriptRead } from "./useScriptRead";
 
 type Props = Session & {
   detail?: Detail; owner: string; sdk?: ScriptWorkbenchResponse;
+  policy?: ScriptOperationAccess; revoke: () => void;
   setBusy: (busy: boolean) => void; setDirty: (dirty: boolean) => void;
   open: (target?: ScriptTarget, refresh?: boolean) => void;
 };
 type Review = "Publish" | "Run" | "Restore" | "Retire" | "Copy" | "Discard";
 const baseTabs = ["Source", "Permissions", "Test"];
 
-export function ScriptEditor({ detail, api, actor, owner, sdk, setBusy, setDirty, open }: Props) {
+export function ScriptEditor({ detail, api, actor, owner, sdk, policy, setBusy, setDirty, open, revoke }: Props) {
   const item = detail?.item;
   const [tab, select] = useState("Source");
   const [editing, setEditing] = useState(!detail);
@@ -31,17 +32,29 @@ export function ScriptEditor({ detail, api, actor, owner, sdk, setBusy, setDirty
   const [notice, report] = useState("");
   const [error, fail] = useState("");
   const [busy, wait] = useState(false);
-  const [stale, setStale] = useState(false);
+  const [conflict, setConflict] = useState<string>();
+  const stale = conflict === JSON.stringify([form.scope, form.slug]);
   const [denied, setDenied] = useState(false);
   const pending = useRef(false);
   const access = sdk?.op === "sdk" ? sdk.access : undefined;
-  const head = useScriptRead(api, stale && item ? { op: "get", actor, target: { slug: item.slug, scope: item.scope } } : undefined);
+  const checked = useCallback(async (request: ScriptWorkbenchRequest) => {
+    const response = await api(request).catch(() => offline);
+    if (response.op === "error" && response.code === "denied" && item) {
+      const recheck = await api({ op: "get", actor, target: publication(item) }).catch(() => offline);
+      if (recheck.op !== "get") setDenied(true);
+    }
+    return response;
+  }, [api, actor, item]);
+  useEffect(() => {
+    if (denied) revoke();
+  }, [denied, revoke]);
+  const head = useScriptRead(checked, stale && item ? { op: "get", actor, target: { slug: item.slug, scope: item.scope } } : undefined);
   const writable = item && canWrite(item.scope);
-  const may = (operation: string) => !access || access.operations.includes(operation);
+  const may = (operation: string) => !!policy?.operations.includes(operation);
   const current = detail && detail.head === item?.version;
   const tabs = [...baseTabs, ...(item ? ["Runs"] : []), ...(writable ? ["Versions"] : []),
     ...(writable && current && !editing ? ["Services"] : [])];
-  const session = { actor, api };
+  const session = { actor, api: checked };
   function lock(value: boolean) {
     pending.current = value;
     wait(value);
@@ -80,15 +93,11 @@ export function ScriptEditor({ detail, api, actor, owner, sdk, setBusy, setDirty
     lock(true);
     fail("");
     report("");
-    const response = await api(request).catch(() => offline);
-    if (response.op === "error" && response.code === "denied" && item) {
-      const recheck = await api({ op: "get", actor, target: publication(item) }).catch(() => offline);
-      setDenied(recheck.op !== "get");
-    }
+    const response = await checked(request);
     lock(false);
     switch (response.op) {
       case "error":
-        if (response.code === "stale") setStale(true);
+        if (response.code === "stale" && request.op === "publish") setConflict(JSON.stringify([request.scope, request.draft.slug]));
         fail(response.message);
         return;
       case "validate": report("Valid · source " + response.sourceHash.slice(0, 12)); return;
@@ -124,7 +133,7 @@ export function ScriptEditor({ detail, api, actor, owner, sdk, setBusy, setDirty
         else {
           setEditing(false);
           setForm(fields(detail));
-          setStale(false);
+          setConflict(undefined);
           reset();
           select("Source");
         }
@@ -156,11 +165,9 @@ export function ScriptEditor({ detail, api, actor, owner, sdk, setBusy, setDirty
       setReview(action);
     } catch (err) { fail(String(err)); }
   }
-  if (denied) return <div className="sw-empty"><h3>Access denied</h3>
-    <p role="alert">Source hidden. Check this Agent’s current permissions.</p>
-    <button onClick={() => open(undefined, true)}>Clear and reload</button></div>;
+  if (denied) return null;
   const immutable = detail && item && !editing;
-  const canRun = immutable && !item.services && !detail.quarantined && detail.head > 0 && access?.operations.includes("script_run");
+  const canRun = immutable && !item.services && !detail.quarantined && detail.head > 0 && may("script_run");
   let capabilities;
   try { capabilities = definition(form).capabilities; } catch { /* Editable JSON can be incomplete. */ }
   return <>
@@ -168,11 +175,11 @@ export function ScriptEditor({ detail, api, actor, owner, sdk, setBusy, setDirty
       <div className="sw-flex">
         <h3 className="sw-grow">{item?.name ?? "New script"}</h3>
         {immutable && !!detail.head && <button disabled={busy || !may("script_copy") || !may("script_upsert")} onClick={() => propose("Copy")}>Copy</button>}
-        {immutable && writable && current && <button disabled={busy} className="sw-primary"
+        {immutable && writable && current && <button disabled={busy || !may("script_upsert")} className="sw-primary"
           onClick={() => { setEditing(true); select("Source"); setDirty(true); reset(); }}>Edit</button>}
         {editing && <>
           <button disabled={busy} onClick={() => propose("Discard")}>Discard</button>
-          <button disabled={busy} onClick={() => act("Validate")}>Validate</button>
+          <button disabled={busy || !may("script_test")} onClick={() => act("Validate")}>Validate</button>
           <button disabled={busy || stale || !may("script_upsert")} className="sw-primary" onClick={() => propose("Publish")}>Review publish</button>
         </>}
       </div>
@@ -186,6 +193,7 @@ export function ScriptEditor({ detail, api, actor, owner, sdk, setBusy, setDirty
       {busy && <p role="status">Waiting for the owner…</p>}
       {notice && <p role="status">{notice}</p>}
       {error && <p role="alert">{error}</p>}
+      {stale && !item && <p>Choose a different slug or scope to publish this draft.</p>}
       {stale && head?.op === "get" && <details open><summary>Compare current v{head.item.version} with this draft</summary>
         <Comparison from={fields(head)} to={form} /><p>Keep editing or discard this draft to reopen the current version.</p>
       </details>}
@@ -209,7 +217,7 @@ export function ScriptEditor({ detail, api, actor, owner, sdk, setBusy, setDirty
           <div>
             {!item && form.source === fields().source && !form.actions && form.schema === "{}" &&
               <button onClick={() => edit(counterExample)}>Use counter service example</button>}
-            {editing ? <Metadata value={form} edit={edit} existing={!!item} share={access?.canShare} /> :
+            {editing ? <Metadata value={form} edit={edit} existing={!!item} share={policy?.canShare} /> :
               <><p>{item?.description}</p><small>Source hash</small><code>{item?.sourceHash}</code>
                 <details><summary>Manifest and immutable revision</summary><pre>{json(item)}</pre></details></>}
             <label>JavaScript source<textarea className="sw-code" readOnly={!editing} value={form.source} spellCheck={false}
@@ -220,9 +228,9 @@ export function ScriptEditor({ detail, api, actor, owner, sdk, setBusy, setDirty
         {tab === "Permissions" && <>
           {editing && <label>Capabilities JSON<textarea spellCheck={false} rows={8} value={form.grants}
             onChange={event => edit({ grants: event.target.value })} /></label>}
-          {access && <details><summary>Effective script operations</summary>
-            <p>{access.operations.join(", ")}</p>
-            <p>{access.canShare ? "Profile publication available." : "Profile publication requires an unrestricted Full Access Agent."}</p>
+          {policy && <details><summary>Effective script operations</summary>
+            <p>{policy.operations.join(", ")}</p>
+            <p>{policy.canShare ? "Profile publication available." : "Profile publication requires an unrestricted Full Access Agent."}</p>
           </details>}
           {capabilities && <GrantReport capabilities={capabilities} access={access} />}
           <ConnectorDiscovery {...session} access={access} declare={editing ? stageConnector : undefined} />
@@ -235,7 +243,7 @@ export function ScriptEditor({ detail, api, actor, owner, sdk, setBusy, setDirty
           <label>Fixtures JSON<textarea spellCheck={false} rows={4} value={fixtures} onChange={e => { setFixtures(e.target.value); reset(); }} /></label>
           <p>Supply mockTools by tool name, mockDecisions by decision ID, and mockPrompt as text.</p>
           <div className="sw-flex">
-            <button className="sw-primary" onClick={() => act("Test")}>Test fixture</button>
+            <button className="sw-primary" disabled={!may("script_test")} onClick={() => act("Test")}>Test fixture</button>
             {immutable && !item.services && <button disabled={!canRun} onClick={() => propose("Run")}>Review live run</button>}
           </div>
           {item?.services && <p>Use Services to run a live action with its schema and state.</p>}
@@ -248,10 +256,10 @@ export function ScriptEditor({ detail, api, actor, owner, sdk, setBusy, setDirty
             {!current && <button disabled={editing || !may("script_restore") || !may("script_upsert")} onClick={() => propose("Restore")}>Restore v{item.version}</button>}
             {current && <button disabled={editing || !may("script_delete")} onClick={() => propose("Retire")}>Retire script</button>}
           </div>
-          <Versions {...session} detail={detail} scope={item.scope} open={open} locked={editing} />
+          <Versions {...session} detail={detail} slug={item.slug} scope={item.scope} open={open} locked={editing} />
         </>}
         {tab === "Services" && detail && item && canWrite(item.scope) && <Services {...session} owner={owner}
-          detail={detail} scope={item.scope} access={access} lock={lock} denied={() => setDenied(true)} />}
+          detail={detail} scope={item.scope} access={access} policy={policy} lock={lock} />}
       </fieldset>
     </div>
     {review && <Confirm title={review + " " + (item?.slug ?? form.slug)} label={review}
@@ -272,18 +280,18 @@ export function ScriptEditor({ detail, api, actor, owner, sdk, setBusy, setDirty
         {copyScope === "profile" && <p>All Agents in this profile can read the copied source.</p>}
         <label>New slug<input value={copySlug} onChange={e => setCopySlug(e.target.value)} /></label>
         <label>Target scope<Select value={copyScope} onChange={setCopyScope} options={[
-          { value: "agent", label: "Agent" }, { value: "profile", label: "Profile", disabled: !access?.canShare },
+          { value: "agent", label: "Agent" }, { value: "profile", label: "Profile", disabled: !policy?.canShare },
         ]} /></label>
       </>}
       {review === "Run" && item && <>
         <code>v{item.version} · {item.revision}</code><code>Source · {item.sourceHash}</code>
-        <p>Live · {actor.backend} adapter. Model and cost are resolved at runtime. Tools can modify external systems. State changes persist. Fixtures are ignored.</p>
+        <p>Live · Owner backend {actor.backend}. The inference adapter, model and cost are resolved at runtime. Tools can modify external systems. State changes persist. Fixtures are ignored.</p>
         <GrantReport capabilities={item.capabilities} access={access} />
         <pre>{input}</pre>
       </>}
       {review === "Retire" && <p>Remove v{item?.version} from the catalog and revoke its endpoint tokens. History stays available. Pinned runs will fail until restored.</p>}
       {review === "Restore" && item && <GrantReport capabilities={item.capabilities} access={access} />}
-      {review === "Restore" && <p>Publish v{item?.version} as a new version. Existing pins stay unchanged.</p>}
+      {review === "Restore" && <p>Publish v{item?.version} as a new version. This revokes all current endpoint tokens immediately. Existing pins stay unchanged.</p>}
     </Confirm>}
   </>;
 }

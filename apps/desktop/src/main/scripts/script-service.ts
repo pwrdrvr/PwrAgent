@@ -117,9 +117,9 @@ export class ScriptService {
     controllers.delete(this.host);
   }
 
-  async services(actor: AutomationAgentAssignment, request: ScriptServiceRequest): Promise<ScriptServiceResponse> {
+  async services(actor: AutomationAgentAssignment, request: ScriptServiceRequest, expectedProject?: string): Promise<ScriptServiceResponse> {
     const owner = { backend: actor.backend, threadId: actor.threadId };
-    return this.controller().manage(owner, request);
+    return this.controller().manage(owner, request, expectedProject);
   }
 
   private async location(actor: Actor, operation: ScriptOperation = "script_run", required: ScriptOperation[] = []) {
@@ -130,7 +130,7 @@ export class ScriptService {
     if (!isThreadExecutionMode(mode) || !await this.host.getThreadAgentMetadata({ backend, threadId })) {
       throw new Error("Expected an authorized Agent thread");
     }
-    const allowed = this.host.assignedAgents?.store.tools(actor);
+    const allowed = this.host.assignedAgents?.store.tools(actor, { liveAssignment: true });
     if (allowed && (!allowed.includes(operation) || required.some(name => !allowed.includes(name))
       || ((operation === "script_copy" || operation === "script_restore") && !allowed.includes("script_upsert"))
       || ((operation === "script_copy" || operation === "script_action_list") && !allowed.includes("script_get")))) {
@@ -144,7 +144,7 @@ export class ScriptService {
   desktop(host: DesktopBackendRegistry, request: import("@pwragent/shared/script-workbench").ScriptWorkbenchRequest) {
     return scriptWorkbench({
       host, registry: this.registry, handle: this.handle, locate: (actor, operation) => this.location(actor, operation),
-      services: (actor, action) => this.services(actor, action),
+      services: (actor, action, project) => this.services(actor, action, project),
     }, request);
   }
 
@@ -205,7 +205,7 @@ export class ScriptService {
     if (!nodes.length) return [];
     const resolve = await this.previewResolver(actor).catch(() => undefined);
     return pinnedConnectors(nodes, (slug, pin) => resolve?.(slug, pin).manifest,
-      selection, () => this.host.assignedAgents?.store.tools(actor));
+      selection, () => this.host.assignedAgents?.store.tools(actor, { liveAssignment: true }));
   }
 
   async workflow(
@@ -437,7 +437,7 @@ export class ScriptService {
       decisionsAvailable: async () => {
         const mode = await this.host.resolveAgentCallerExecutionMode(context);
         return scriptRequestAllowed(mode, "decisions_invoke", {}, profile, undefined, script.manifest.capabilities,
-          this.host.assignedAgents?.store.tools(context)) && await this.host.isResearchDecisionsReady();
+          this.host.assignedAgents?.store.tools(context, { liveAssignment: true })) && await this.host.isResearchDecisionsReady();
       },
       decision: (args, abort) => tool("decisions_invoke", args, abort),
       select: async (spec, abort) => {

@@ -5,7 +5,7 @@ import type {
 
 export type Detail = Extract<ScriptWorkbenchResponse, { op: "get" }>;
 export type ReadRequest = ScriptWorkbenchRequest & (
-  | { op: "get" | "list" | "history" | "runs" | "sdk" | "connector" }
+  | { op: "get" | "list" | "history" | "runs" | "access" | "sdk" | "connector" }
   | { op: "services"; request: { op: "list" } }
 );
 export type Fields = Omit<ScriptDraft, "inputSchema" | "capabilities" | "services"> & {

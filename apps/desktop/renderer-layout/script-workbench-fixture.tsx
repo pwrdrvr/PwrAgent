@@ -23,6 +23,9 @@ const api: ScriptWorkbenchApi = async request => {
       op: "get", item, head: 11, quarantined: false,
       source: "export default async function(ctx) {\n  return ctx.tools.get_forge_status(ctx.input)\n}",
     };
+    case "access": return { op: "access", access: {
+      mode: "default", canShare: false, operations: ["script_get", "script_run", "script_sdk"],
+    } };
     case "sdk": return { op: "sdk", definitions: "", access: {
       mode: "default", canShare: false, tools: ["get_forge_status"], connectors: [], operations: ["script_run"],
     } };

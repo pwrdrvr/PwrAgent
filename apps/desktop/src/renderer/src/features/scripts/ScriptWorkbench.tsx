@@ -9,11 +9,12 @@ import { useNavigationQueryResource } from "../../lib/useNavigationQueryResource
 import type { ScriptWorkbenchPin } from "./open-script-workbench";
 import { canWrite, filterScripts, publication, scopeNames } from "./workbench-model";
 import { useScriptRead } from "./useScriptRead";
+import { Versions } from "./ScriptPanels";
 import { ScriptEditor } from "./ScriptEditor";
 import "./scripts.css";
 
 const identity = (actor: ScriptOwner) => buildThreadIdentityKey(actor.backend, actor.threadId);
-type Work = ScriptTarget | "new";
+type Work = ScriptTarget | "new" | { retired: string; scope: "agent" | "profile" };
 
 export default function ScriptWorkbench({ desktopApi, api, pin, close }: {
   desktopApi: DesktopApi; api: ScriptWorkbenchApi; pin?: ScriptWorkbenchPin; close: () => void;
@@ -75,9 +76,11 @@ function OwnerWorkspace({ api, actor, owner, pin, locked, setDirty, setBusy }: {
   api: ScriptWorkbenchApi; actor: ScriptOwner; owner: string; pin?: ScriptWorkbenchPin; locked: boolean;
   setDirty: (dirty: boolean) => void; setBusy: (busy: boolean) => void;
 }) {
-  const [target, setTarget] = useState<Work | undefined>(() => pin && {
-    slug: pin.scriptId, version: pin.version ?? 0, revision: pin.digest, scope: pin.scope, sourceHash: pin.sourceHash,
-  });
+  const invalidPin = !!pin && pin.version === undefined && !pin.digest;
+  const [revoked, hide] = useState(false);
+  const [target, setTarget] = useState<Work | undefined>(() => !invalidPin && pin ? {
+    slug: pin.scriptId, version: pin.version, revision: pin.digest, scope: pin.scope, sourceHash: pin.sourceHash,
+  } : undefined);
   const [generation, refresh] = useState(0);
   const [selection, choose] = useState(0);
   const [scope, setScope] = useState<ScriptScope>();
@@ -86,9 +89,12 @@ function OwnerWorkspace({ api, actor, owner, pin, locked, setDirty, setBusy }: {
   const [retired, setRetired] = useState("");
   const list = useScriptRead(api, { op: "list", actor, scope, after: pages.at(-1) }, generation);
   const rows = useMemo(() => filterScripts(list?.op === "list" ? list.items : [], query), [list, query]);
-  const detail = useScriptRead(api, target && target !== "new" ? { op: "get", actor, target } : undefined, selection + generation);
-  const sdk = useScriptRead(api, { op: "sdk", actor }, generation);
+  const detail = useScriptRead(api, target && target !== "new" && "slug" in target ? { op: "get", actor, target } : undefined, selection + generation);
+  const permissions = useScriptRead(api, { op: "access", actor }, generation);
+  const policy = permissions?.op === "access" ? permissions.access : undefined;
+  const sdk = useScriptRead(api, policy?.operations.includes("script_sdk") ? { op: "sdk", actor } : undefined, generation);
   const open = (next?: Work, reload = false) => {
+    hide(false);
     setDirty(next === "new");
     setTarget(next);
     choose(n => n + 1);
@@ -98,7 +104,7 @@ function OwnerWorkspace({ api, actor, owner, pin, locked, setDirty, setBusy }: {
     <aside className="sw-catalog">
       <div className="sw-filter">
         <div className="sw-flex">
-          <button className="sw-primary" disabled={locked} onClick={() => open("new")}>New script</button>
+          <button className="sw-primary" disabled={locked || !policy?.operations.includes("script_upsert")} onClick={() => open("new")}>New script</button>
           <button disabled={locked} onClick={() => refresh(n => n + 1)}>Refresh</button>
         </div>
         <div className="sw-flex" role="group" aria-label="Script scope">
@@ -132,20 +138,28 @@ function OwnerWorkspace({ api, actor, owner, pin, locked, setDirty, setBusy }: {
         </div>
         {(scope === "agent" || scope === "profile") && <form className="sw-flex" onSubmit={event => {
           event.preventDefault();
-          if (!locked && retired) open({ slug: retired, scope, version: 1 });
+          if (!locked && retired) open({ retired, scope });
         }}>
           <input aria-label="Retired script slug" placeholder="Open retired slug" value={retired} onChange={e => setRetired(e.target.value)} />
-          <button disabled={locked || !retired}>Open v1</button>
+          <button disabled={locked || !retired || !policy?.operations.includes("script_history")}>Open history</button>
         </form>}
       </footer>
     </aside>
     <section className="sw-content" aria-label="Script details">
-      {pin && <div className="sw-notice">Workflow pin · {pin.scriptId} v{pin.version}. Publishing leaves this pin unchanged.</div>}
-      {!target ? <div className="sw-empty"><h3>Select a script</h3><p>Inspect a revision, copy a starter or test a draft.</p></div>
+      {pin && <div className="sw-notice">Workflow pin · {pin.scriptId} {pin.version === undefined ? pin.digest?.slice(0, 12) : "v" + pin.version}. Publishing leaves this pin unchanged.</div>}
+      {permissions?.op === "error" && <p role="alert">{permissions.message}</p>}
+      {revoked ? <p role="alert">Source hidden. Check this Agent’s current permissions.</p>
+        : invalidPin && !target ? <p role="alert">This workflow step has no verifiable revision.</p>
+        : target && target !== "new" && "retired" in target
+          ? <div className="sw-panel"><h3>{target.retired}</h3>
+            <Versions key={target.scope + target.retired} api={api} actor={actor} slug={target.retired}
+              scope={target.scope} open={open} locked={locked} /></div>
+        : !target ? <div className="sw-empty"><h3>Select a script</h3><p>Inspect a revision, copy a starter or test a draft.</p></div>
         : target === "new" || detail?.op === "get"
           ? <ScriptEditor key={JSON.stringify([target, generation])} api={api} actor={actor} owner={owner}
             detail={target !== "new" && detail?.op === "get" ? detail : undefined}
-            sdk={sdk} open={open} setDirty={setDirty} setBusy={setBusy} />
+            sdk={sdk} policy={policy} open={open} setDirty={setDirty} setBusy={setBusy}
+            revoke={() => { open(undefined, true); hide(true); }} />
           : detail?.op === "error" ? <p role="alert">{detail.message}</p> : <p role="status">Verifying revision…</p>}
     </section>
   </div>;

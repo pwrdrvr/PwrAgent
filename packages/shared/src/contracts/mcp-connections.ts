@@ -1182,6 +1182,8 @@ export type RemoveMcpConnectionRequest = {
  * discards the cache first.
  */
 export type ListMcpConnectionToolsRequest = {
+  /** Fresh definitions only. Skip Settings probes, caches and discovery writes. */
+  scriptCatalogOnly?: boolean;
   connectionId: McpConnectionId;
   refresh?: boolean;
   /**

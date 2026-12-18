@@ -1174,9 +1174,9 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
 
   // Desktop authoring has no live turn. Use only local definitions and
   // advertisement policy here. Dispatch still checks each call independently.
-  async desktopScriptTools(context: ResolvedAgentToolMcpCallContext) {
+  async desktopScriptTools(context: ResolvedAgentToolMcpCallContext, names?: string[]) {
     const tools: AgentMcpTool[] = [];
-    for (const [name, binding] of await this.scriptOperations(context)) {
+    for (const [name, binding] of await this.scriptOperations(context, names)) {
       if (binding && scriptOperationSupported(name) && await this.isToolAdvertised(name, context)) {
         tools.push(binding.tool);
       }

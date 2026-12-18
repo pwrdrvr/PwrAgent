@@ -25,6 +25,7 @@ export type ScriptWorkbenchRequest = { actor: ScriptOwner } & (
   | { op: "history"; slug: string; scope: WritableScope; beforeVersion?: number }
   | { op: "runs"; target: ScriptPublication }
   | { op: "connector"; connectionId: string }
+  | { op: "access" }
   | { op: "sdk"; tool?: string }
   | { op: "validate"; draft: ScriptDraft }
   | { op: "test"; draft: ScriptDraft; input: ScriptData; fixtures: ScriptFixtures }
@@ -33,18 +34,23 @@ export type ScriptWorkbenchRequest = { actor: ScriptOwner } & (
   | { op: "copy"; target: ScriptPublication; targetSlug: string; targetScope: WritableScope }
   | { op: "restore"; target: ScriptPublication; expectedVersion: number }
   | { op: "delete"; target: ScriptPublication }
-  | { op: "services"; request: ScriptServiceRequest }
+  | { op: "services"; workspace?: never; request: Extract<ScriptServiceRequest, { op: "list" }> }
+  | { op: "services"; workspace: string; request: Exclude<ScriptServiceRequest, { op: "list" }> }
 );
 
-export type ScriptAccessReport = {
+export type ScriptOperationAccess = {
   mode: string;
   canShare: boolean;
   operations: string[];
+};
+
+export type ScriptAccessReport = ScriptOperationAccess & {
   tools: string[];
   connectors: { connectionId: string; name: string; grants?: string[] }[];
 };
 
 export type ScriptWorkbenchResponse =
+  | { op: "access"; access: ScriptOperationAccess }
   | { op: "list"; items: ScriptSummary[]; next?: string }
   | { op: "get"; item: ScriptSummary; source: string; quarantined: boolean; head: number }
   | { op: "history"; items: (ScriptSummary & { active: boolean })[]; next?: number }
@@ -58,7 +64,7 @@ export type ScriptWorkbenchResponse =
   | { op: "run" | "test"; record: ScriptRunRecord }
   | { op: "publish" | "copy" | "restore"; item: ScriptSummary }
   | { op: "delete" }
-  | { op: "services"; result: ScriptServiceResponse }
+  | { op: "services"; workspace: string; result: ScriptServiceResponse }
   | { op: "error"; message: string; code: "denied" | "stale" | "invalid" | "unavailable" };
 
 export type ScriptWorkbenchApi = (request: ScriptWorkbenchRequest) => Promise<ScriptWorkbenchResponse>;

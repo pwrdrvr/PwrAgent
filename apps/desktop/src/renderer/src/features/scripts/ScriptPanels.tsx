@@ -33,6 +33,8 @@ export function GrantReport({ capabilities, access }: { capabilities: ScriptCapa
       <div className="sw-row" key={name}><code>{name}</code>
         <small>{!access ? "Unknown" : tools.has(name) ? "Allowed by role and mode · checked again at invocation" : "Unavailable"}</small>
       </div>)}
+    {(!!capabilities.connectorGrants?.length || capabilities.tools?.includes("call_mcp_tool")) &&
+      <p>Connector calls are unavailable in desktop runs and service actions. Earlier effects can still take place before a call fails.</p>}
     {capabilities.connectorGrants?.map(grant => {
       const server = connections.get(grant.connectionId);
       const id = scriptConnectorGrant(grant.connectionId, grant.toolName);
@@ -41,7 +43,7 @@ export function GrantReport({ capabilities, access }: { capabilities: ScriptCapa
         <code>{grant.schemaRevision}</code>
         <small>{!access ? "Unknown" : !server ? "Not selected or unavailable" :
           !tools.has("call_mcp_tool") || !access.operations.includes("script_run")
-            || (server.grants && (!id || !server.grants.includes(id))) ? "Role denied" : "Selected · requires live Agent approval"}</small>
+            || (server.grants && (!id || !server.grants.includes(id))) ? "Role denied" : "Selected · available only in a live Agent turn"}</small>
       </div>;
     })}
   </>;
@@ -100,20 +102,19 @@ export function Metadata({ value, edit, existing, share }: {
   </>;
 }
 
-export function Versions({ api, actor, detail, scope, open, locked }: Session & {
-  detail: Detail; scope: WritableScope; open: (target: ScriptTarget) => void; locked: boolean;
+export function Versions({ api, actor, detail, slug, scope, open, locked }: Session & {
+  detail?: Detail; slug: string; scope: WritableScope; open: (target: ScriptTarget) => void; locked: boolean;
 }) {
-  const { item } = detail;
   const [before, setBefore] = useState<number>();
   const [compare, setCompare] = useState<ScriptTarget>();
-  const history = useScriptRead(api, { op: "history", actor, scope, slug: item.slug, beforeVersion: before });
+  const history = useScriptRead(api, { op: "history", actor, scope, slug, beforeVersion: before });
   const other = useScriptRead(api, compare && { op: "get", actor, target: compare });
   return <>
     <h3>Published versions</h3>
     {history?.op === "error" && <p role="alert">{history.message}</p>}
     {other?.op === "error" && <p role="alert">{other.message}</p>}
-    {other?.op === "get" && <>
-      <h4>v{other.item.version} → v{item.version}</h4>
+    {detail && other?.op === "get" && <>
+      <h4>v{other.item.version} → v{detail.item.version}</h4>
       <Comparison from={fields(other)} to={fields(detail)} />
     </>}
     {!history && <p role="status">Loading history…</p>}
@@ -122,7 +123,7 @@ export function Versions({ api, actor, detail, scope, open, locked }: Session & 
         <div className="sw-flex"><b>v{row.version}{row.active ? " · Current" : ""}</b>
           <code>{row.revision.slice(0, 12)}</code>
           <button disabled={locked} onClick={() => open(publication(row))}>Open v{row.version}</button>
-          <button disabled={row.version === item.version} onClick={() => setCompare(publication(row))}>Compare v{row.version}</button>
+          {detail && <button disabled={row.version === detail.item.version} onClick={() => setCompare(publication(row))}>Compare v{row.version}</button>}
         </div>
         {row.publication && <small>{row.publication.author} · {new Date(row.publication.createdAt).toLocaleString()}
           {row.publication.fromRevision && " · From " + row.publication.fromRevision.slice(0, 12)}</small>}
@@ -175,8 +176,9 @@ export function ConnectorDiscovery({ actor, api, access, declare }: Session & {
   access?: ScriptAccessReport; declare?: (grant: import("@pwragent/shared/scripts").ScriptConnectorGrant) => void;
 }) {
   const [selected, setSelected] = useState("");
+  const [generation, refresh] = useState(0);
   const [query, filter] = useState("");
-  const response = useScriptRead(api, selected ? { actor, op: "connector", connectionId: selected } : undefined);
+  const response = useScriptRead(api, selected ? { actor, op: "connector", connectionId: selected } : undefined, generation);
   const results = response?.op === "connector"
     ? response.grants.filter(g => g.toolName.toLowerCase().includes(query.toLowerCase())) : [];
   return <>
@@ -185,7 +187,7 @@ export function ConnectorDiscovery({ actor, api, access, declare }: Session & {
       <p>Find tools contacts the selected server for its catalog. No script source or inputs are sent.</p>}
     {access?.connectors.map(c => <div className="sw-row" key={c.connectionId}>
       <b>{c.name}</b><code>{c.connectionId}</code>
-      <button aria-pressed={selected === c.connectionId} onClick={() => { setSelected(c.connectionId); filter(""); }}>
+      <button aria-pressed={selected === c.connectionId} onClick={() => { setSelected(c.connectionId); refresh(n => n + 1); filter(""); }}>
         Find tools on {c.name}
       </button>
     </div>)}

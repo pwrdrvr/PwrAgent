@@ -299,7 +299,7 @@ export class DesktopAssignedAgents {
           if (turn === "busy") return turn;
           return {
             parent: actor, child: { ...ref, turnId: turn.turnId }, workflow: workflow?.origin,
-            roleName: agent.name, roleSlug: slug, agentMode: agent.mode,
+            roleName: agent.name, roleSlug: slug, roleId: agent.id, agentMode: agent.mode,
             model: effective?.model ?? selected?.model ?? agent.defaultModel, startedAt, status: "running", title: title ?? agent.name,
             startedByLabel: this.host.getCachedThreadSummary(actor)?.title,
           };

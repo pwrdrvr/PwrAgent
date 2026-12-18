@@ -3024,6 +3024,7 @@ export class McpConnectionGatewayService {
     }
     if (!this.gatewayEnabled()) throw new Error(GATEWAY_OFF_ERROR);
     const connection = this.requireConnection(request.connectionId);
+    if (request.scriptCatalogOnly) return this.readConnectionTools(connection, undefined);
     const readAccess = request.readAccess === true;
     if (request.refresh || readAccess) this.invalidateConnectionTools(connection.id, { revise: false });
     const cached = this.toolInventories.get(connection.id);
@@ -3084,7 +3085,7 @@ export class McpConnectionGatewayService {
 
   private async readConnectionTools(
     connection: McpConnectionRecord,
-    generation: number,
+    generation: number | undefined,
     readAccess = false,
   ): Promise<ListMcpConnectionToolsResponse> {
     const discovery = new McpDiscovery(connection.id, Date.now() + MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS);
@@ -3113,14 +3114,16 @@ export class McpConnectionGatewayService {
         }
         cursors.add(cursor);
       }
+      const scriptIdentity = scriptConnectionIdentity(connection);
+      const scriptPins = definitions.map(tool => ({
+        toolName: tool.name, schemaRevision: "script-v1:" + gatewayToolRevision(scriptIdentity, 0, tool),
+      }));
+      if (generation === undefined) return { connectionId: connection.id, tools, fetchedAt: Date.now(), scriptPins };
       const skillCount = await this.countMcpSkills(session.client, discovery);
       const serverName = mcpServerInfoDisplayName(session.client.getServerVersion?.());
       const access = await this.readConnectionAccess(connection, session.client, definitions, discovery.deadlineAt, readAccess);
-      const scriptIdentity = scriptConnectionIdentity(connection);
       const inventory: ListMcpConnectionToolsResponse = {
-        scriptPins: definitions.map(tool => ({
-          toolName: tool.name, schemaRevision: "script-v1:" + gatewayToolRevision(scriptIdentity, 0, tool),
-        })),
+        scriptPins,
         connectionId: connection.id,
         tools,
         ...(skillCount ? { skillCount } : {}),
@@ -6035,6 +6038,7 @@ export class McpConnectionGatewayService {
         connectionId: values.connectionId,
         ...(values.refresh === true ? { refresh: true } : {}),
         ...(values.readAccess === true ? { readAccess: true } : {}),
+        ...(values.scriptCatalogOnly === true ? { scriptCatalogOnly: true } : {}),
       });
     }
     if (operation === "broker/set-enabled") {

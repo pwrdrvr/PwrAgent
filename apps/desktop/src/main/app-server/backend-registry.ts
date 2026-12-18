@@ -3777,13 +3777,13 @@ export class DesktopBackendRegistry {
   }
 
   async scriptConnectorTools(connectionId: string) {
-    const tools = await this.mcpConnectionService?.listConnectionTools?.({ connectionId });
+    const tools = await this.mcpConnectionService?.listConnectionTools?.({ connectionId, scriptCatalogOnly: true });
     if (!tools?.scriptPins || tools.connectionId !== connectionId) throw Error("Connector pins unavailable");
     return tools.scriptPins;
   }
 
-  async desktopScriptTools(actor: import("@pwragent/shared/script-workbench").ScriptOwner) {
-    return await this.agentToolMcpServer?.desktopScriptTools?.({ ...actor, turnId: randomUUID() }) ?? [];
+  async desktopScriptTools(actor: import("@pwragent/shared/script-workbench").ScriptOwner, names?: string[]) {
+    return await this.agentToolMcpServer?.desktopScriptTools?.({ ...actor, turnId: randomUUID() }, names) ?? [];
   }
 
   private get scriptSdk(): ScriptSdkHandler | undefined {
@@ -3810,7 +3810,7 @@ export class DesktopBackendRegistry {
       const mode = await this.resolveAgentCallerExecutionMode(context);
       if (name === "call_mcp_tool" && (!await this.getThreadAgentMetadata(context)
         || !this.isLiveDynamicToolCall(context.backend, context))) return false;
-      const role = this.assignedAgents?.store.tools(context);
+      const role = this.assignedAgents?.store.tools(context, { liveAssignment: true });
       if (name === "call_mcp_tool" && role && !role.includes("script_run")) return false;
       return scriptRequestAllowed(mode, name, args, policy.profile, servers, policy.capabilities, role);
     });
