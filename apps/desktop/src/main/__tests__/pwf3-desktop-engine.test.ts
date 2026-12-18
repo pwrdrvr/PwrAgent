@@ -67,6 +67,11 @@ async function network(routed: boolean, queued = false) {
     });
     const desktop = {
       turnViewers, preview,
+      projects: {
+        handle: async (_viewer: string, action: string) => action === "listRoots"
+          ? { action, roots: [root] }
+          : { action, folders: ["src", "test"], truncated: false },
+      },
       inbox: join(root, local, "inbox"), store: new SqliteCommandReceiptStore(db),
       registry: {
         renameThread, submitTurn, onEvent: (fn: Listener) => { listeners.add(fn); return () => listeners.delete(fn); },
@@ -140,6 +145,18 @@ async function network(routed: boolean, queued = false) {
   resetPwf3Telemetry();
   return { backend: openBackend(), openBackend, viewer, client: native()!, root, first, last, owner, methods, received, submitTurn, renameThread, legacy };
 }
+
+it.each([false, true])("routes desktop project reads without a compatibility RPC (gateway %s)", async routed => {
+  const { backend, root, owner, methods, legacy } = await network(routed);
+  await expect(backend.remoteProject({ action: "listRoots" })).resolves.toEqual({ action: "listRoots", roots: [root] });
+  await expect(backend.remoteProject({ action: "browse", location: { root, segments: [] } })).resolves.toMatchObject({
+    action: "browse", folders: ["src", "test"],
+  });
+  expect(methods.filter(method => method === "domain.read")).toHaveLength(routed ? 4 : 2);
+  owner.caps.splice(owner.caps.indexOf("remote_project_management_v1"), 1);
+  await expect(backend.remoteProject({ action: "listRoots" })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(legacy).not.toHaveBeenCalled();
+});
 
 it.each([false, true])("keeps reads, receipts and binary transfers native (gateway %s)", async routed => {
   const { client, backend, root, owner, first, last, methods, received, submitTurn, renameThread, legacy } = await network(routed);

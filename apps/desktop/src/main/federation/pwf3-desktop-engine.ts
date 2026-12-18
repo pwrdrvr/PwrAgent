@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { basename, join } from "node:path";
+import { basename, join, posix, win32 } from "node:path";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
@@ -12,14 +12,15 @@ import {
 import type { FederationCapability, FederationReceiverPermissions } from "@pwragent/shared/contracts/federation";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { Pwf3CollectionId as Id, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
-import { collections, type Dispatch, type Lookup, type Receipt, type ReplayCursor, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import { collections, type Dispatch, type DomainRead, type Lookup, type Receipt, type ReplayCursor, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { AppServerThreadEntry, AppServerThreadMessage, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link";
 import { normalizeThreadSearchLimit, type ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
 import { MCP_RESOURCE_IMAGE_MIME_TYPES } from "@pwragent/shared/transcript-image-sources";
 import type { HistorySegment, HistoryWindow } from "../app-server/pwf3-history-projection";
-import { FederationRemoteBackendClient } from "./federation-backend-bridge";
+import { parseRemoteProjectRequest } from "./remote-project-input";
+import { FederationRemoteBackendClient, type DesktopCommand } from "./federation-backend-bridge";
 import { federationReadThreadDedupKey } from "./federation-thread-read";
 import { prepareDesktopTurnInput } from "./federation-turn-input-attachments";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
@@ -471,6 +472,16 @@ function desktopClient(app: Application, peer: string, digests: SubmissionDigest
   const transfers = desktopTransfers(app.resources, peer);
   return {
     peer, domain, history, navigation, transfers, shareRead, digests, resources: app.resources, subscriptions: app.subscriptions,
+    async read<Q extends DomainRead>(query: Q, signal = AbortSignal.timeout(30000)) {
+      return unwrap(await domain.read(query, 30000, signal));
+    },
+    async dispatch(command: DesktopCommand, signal?: AbortSignal) {
+      return this.command({ ...command, owner: peer, payloadHash: new Uint8Array(32) }, signal);
+    },
+    async receipt(lookup: Lookup, signal = AbortSignal.timeout(5000)) {
+      if (lookup.owner !== peer) throw new CommandError(E.ERR_SCOPE_DENIED);
+      return unwrap(await domain.receipt(lookup, 5000, signal));
+    },
     subscribeCommand(scope: Lookup, changed: (receipt: Receipt) => void, failed: (error: unknown) => void) {
       if (scope.owner !== peer) throw new CommandError(E.ERR_SCOPE_DENIED);
       return app.subscriptions.create<Receipt, Receipt>({
@@ -808,6 +819,23 @@ async function transcript(client: Client, thread: ThreadKey, turnId: string, ite
   return { entries, messages };
 }
 
+async function projectNames(read: (cursor?: Uint8Array) => Promise<{ items: { name: string }[]; nextCursor?: Uint8Array }>) {
+  const names: string[] = [];
+  let cursor: Uint8Array | undefined;
+  const seen = new Set<string>();
+  do {
+    const page = await read(cursor);
+    names.push(...page.items.map(item => item.name));
+    cursor = page.nextCursor;
+    if (cursor) {
+      const token = Buffer.from(cursor).toString("hex");
+      if (seen.has(token) || seen.size >= 32) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+      seen.add(token);
+    }
+  } while (cursor);
+  return names;
+}
+
 // Select on every call. A backend can outlive the connection it was created
 // on, including a successful migration from the standalone listener.
 export class DesktopRemoteBackend extends FederationRemoteBackendClient {
@@ -815,11 +843,42 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   constructor(private readonly native: () => Client | undefined,
     private readonly roots: () => readonly string[], ...args: Args) {
-    super(...args);
+    super(args[0], args[1], args[2], args[3], native);
     this.localId = args[3];
   }
 
   private readonly localId: Args[3];
+
+  override async remoteProject(request: Input<"remoteProject">): ReturnType<Backend["remoteProject"]> {
+    const client = this.native();
+    if (!client || (request.action !== "listRoots" && request.action !== "browse")) return super.remoteProject(request);
+    const parsed = parseRemoteProjectRequest(request.action, request);
+    if (parsed.action === "listRoots") {
+      const roots = await projectNames(cursor => client.read({ tag: "directory.roots", selector: { ...(cursor && { cursor }) } }));
+      return { action: parsed.action, roots };
+    }
+    if (parsed.action !== "browse") return unsupported();
+    const { root, segments } = parsed.location;
+    // The owner's root determines the path syntax, including on Windows
+    // owners viewed from a POSIX desktop.
+    const path = (root.startsWith("/") ? posix : win32).join(root, ...segments);
+    const folders = await projectNames(cursor => client.read({ tag: "directory.browse", selector: { path, ...(cursor && { cursor }) } }));
+    const filter = parsed.filter?.toLowerCase();
+    return { action: parsed.action, folders: filter ? folders.filter(name => name.toLowerCase().includes(filter)) : folders,
+      truncated: false };
+  }
+
+  override async recordModelSettingsRecent(request: Input<"recordModelSettingsRecent">) {
+    const client = this.native();
+    const { backend, model, reasoningEffort: effort } = request.recent;
+    if (!client || request.scope !== "composer" || !model || !representable(request.recent, "model", "reasoningEffort")) {
+      return super.recordModelSettingsRecent(request);
+    }
+    const result = await client.command({
+      ...admission(client), tag: "model.record", target: { owner: client.peer }, typedInput: { backend, model, ...(effort !== undefined && { effort }) },
+    });
+    if (result.outcome !== "completed") throw new Error("Model selection was not recorded.");
+  }
 
   override async getNavigationQueryPage(...args: Parameters<Backend["getNavigationQueryPage"]>) {
     const client = this.native();
