@@ -716,3 +716,61 @@ it("keeps the link alive when simultaneous feeds fill the outbound lane", async 
   expect(applied + failed.mock.calls.length).toBe(viewers.length);
   for (const [code] of failed.mock.calls) expect(code).toBe(E.ERR_OVERLOADED_BUSY);
 });
+
+it("unregisters only followers of that registration and keeps global policy refresh", async () => {
+  const authorize = vi.fn(() => ({ caller: "C", grants: 8191n }));
+  const owner = new NativeSubscriptionServer({ localId: "A", authorize });
+  const source = log();
+  const removals = [];
+  const resets: number[] = [];
+  const session = {
+    peer: "C", role: PeerRole.owner, peerRole: PeerRole.client, receiveScopes: 8191n, features: 0x1a8n,
+    async sendStream() {},
+    send(frame: Pwf3Frame) {
+      if (frame.frameType === SUB_RESET) resets.push(Number(eventFields(frame).get(1)));
+    },
+  } as unknown as Session;
+  async function open(subId: number, scope: ThreadKey) {
+    const abort = new AbortController();
+    const params = openParams({ subId, topic: "thread", scope, resume: source.current });
+    await owner.handle(eventFrame(SUB_OPEN, params), abort.signal, session);
+    return abort;
+  }
+  // Sharing a replay log must not conflate separately registered projections.
+  const count = 8;
+  for (let i = 1; i <= count; i++) {
+    const scope = { ...thread, threadId: String(i) };
+    removals.push(owner.register("C", { ...target, scope }, source));
+    await open(i, scope);
+  }
+  const first = { ...thread, threadId: "1" };
+  await open(count + 1, first);
+  (await open(count + 2, first)).abort();
+  authorize.mockClear();
+  for (const remove of removals) remove();
+  expect(resets).toEqual([1, count + 1, ...Array.from({ length: count - 1 }, (_, i) => i + 2)]);
+  expect(authorize.mock.calls.length).toBeLessThanOrEqual(count + 1);
+  authorize.mockClear();
+  owner.refresh();
+  expect(authorize).not.toHaveBeenCalled();
+});
+
+it("ignores stale unregister handles when reusing the same replay log", async () => {
+  const owner = router("A");
+  const source = log();
+  const stale = owner.register("phone:C", target, source);
+  stale();
+  const remove = owner.register("phone:C", target, source);
+  const hop = link("C", "A", owner);
+  const { view } = transcript(source);
+  await tick();
+  await view.resume(hop.client);
+  await tick();
+  stale();
+  source.append(turn("new"));
+  await tick();
+  expect(hop.received.map(frame => frame.frameType)).toEqual([SUB_ACK, EVENT_BATCH]);
+  expect(view.current).toEqual(source.snapshot());
+  view.suspend();
+  remove();
+});

@@ -266,7 +266,7 @@ type Registry = Pick<DesktopBackendRegistry,
   "getActiveTurnForThread" | "isThreadLocked" | "listBackends" | "listThreadMcpServers" | "describeThreadMcpConnections"
   | "setThreadMcpConnections" | "setThreadLock" | "renameThread" | "startThread" | "forkThread"
   | "setThreadJobMonitorCreation" | "setThreadTokenMiser" | "setThreadModelSettings" | "interruptTurn"
-  | "runCodexEnvironmentAction" | "setCodexThreadEnvironment"
+  | "runCodexEnvironmentAction" | "setCodexThreadEnvironment" | "undoThreadRewind"
   | "onEvent" | "unsnoozeThreadAndAncestorsOnOperatorReply" | "submitTurn" | "submitTurnIfIdle" | "steerTurn">;
 
 type Request = DomainRead | Dispatch | Lookup;
@@ -302,8 +302,10 @@ export type DesktopDomainOptions = Policy & {
   }>;
   projects?: Pick<RemoteProjectService, "handle">;
   tcp?: {
-    services: Pick<FederationServices, "list" | "lease" | "release" | "renew" | "remove">;
+    services: Pick<FederationServices, "list" | "lease" | "release" | "renew" | "remove" | "ownsLease">;
     threads(viewer: string): Iterable<ThreadKey>;
+    // Point lookup against the same live visibility index as threads().
+    hasThread(viewer: string, thread: ThreadKey): boolean;
   };
   pty?: {
     service: Pick<FederationPtyService, "resize" | "close">;
@@ -322,16 +324,17 @@ function deny(code: E = E.ERR_SCOPE_DENIED): never {
   throw new CommandError(code);
 }
 
-function local({ threadId, backend }: ThreadKey) {
+export function local({ threadId, backend }: ThreadKey) {
   if (!isAppServerBackendKind(backend)) deny(E.ERR_PROFILE_UNSUPPORTED);
   return { threadId, backend };
 }
 
-function revision(value: unknown) {
-  return createHash("sha256").update(JSON.stringify(value)).digest().subarray(0, 16);
+export function revision(value: unknown) {
+  const json = JSON.stringify(value, (_, item) => typeof item === "bigint" ? { integer: String(item) } : item);
+  return createHash("sha256").update(json).digest().subarray(0, 16);
 }
 
-function page<T>(items: T[], { cursor, limit = 200 }: { cursor?: Uint8Array; limit?: number }) {
+export function page<T>(items: T[], { cursor, limit = 200 }: { cursor?: Uint8Array; limit?: number }) {
   const start = cursor?.length === 20 ? Buffer.from(cursor).readUInt32BE() : 0;
   if (cursor && (!start || start >= items.length || !revision(items).equals(cursor.subarray(4)))) deny(E.ERR_CURSOR_EXPIRED);
   const end = start + limit;
@@ -648,7 +651,9 @@ function bindProjects(projects: NonNullable<DesktopDomainOptions["projects"]>, r
 
 function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<OwnerQueries>, writes: Partial<OwnerCommands>) {
   const { services } = tcp;
-  const leases = new Map<string, { viewer: string; serviceId: string; port: number; expiresAtMs: bigint }>();
+  const leases = new Map<string, {
+    viewer: string; thread: ReturnType<typeof local>; serviceId: string; port: number; expiresAtMs: bigint;
+  }>();
   async function* visible(viewer: string, signal?: AbortSignal) {
     for (const key of tcp.threads(viewer)) {
       signal?.throwIfAborted();
@@ -656,10 +661,15 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
       for (const service of await services.list(thread)) yield { thread, service };
     }
   }
-  function owns(viewer: string, serviceId: string, input: Parameters<OwnerCommands["tcpRenew"]>[1]) {
+  function ownedLease(viewer: string, serviceId: string, input: Parameters<OwnerCommands["tcpRenew"]>[1], cleanup = false) {
     const lease = leases.get(input.lease);
-    return lease && lease.viewer === viewer && serviceId === input.serviceId && serviceId === lease.serviceId
-      && lease.port === input.port && input.expiresAtMs === lease.expiresAtMs && lease.expiresAtMs > BigInt(Date.now());
+    if (!lease || lease.viewer !== viewer || serviceId !== input.serviceId || serviceId !== lease.serviceId
+      || lease.port !== input.port || input.expiresAtMs !== lease.expiresAtMs || lease.expiresAtMs <= BigInt(Date.now())) return;
+    // A viewer that lost access can still close its streams and release the lease.
+    if (cleanup) return lease;
+    if (!tcp.hasThread(viewer, lease.thread)) return;
+    if (services.ownsLease(viewer, input.lease, serviceId, input.port)) return lease;
+    leases.delete(input.lease);
   }
   reads.tcpServices = async (selector, context) => {
     const items = [];
@@ -673,27 +683,45 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
       if (service.serviceId !== serviceId || service.port !== port) continue;
       const now = BigInt(Date.now());
       for (const [id, lease] of leases) if (lease.expiresAtMs <= now) leases.delete(id);
-      if (requestedExpiry <= now) return failed;
+      if (requestedExpiry <= now || !tcp.hasThread(viewer, thread)) return failed;
       const { leaseId } = await services.lease(viewer, thread, serviceId);
       const expiresAtMs = now + BigInt(SERVICE_LEASE_MS);
-      leases.set(leaseId, { viewer, serviceId, port, expiresAtMs });
+      if (!tcp.hasThread(viewer, thread) || expiresAtMs <= BigInt(Date.now())) {
+        services.release(viewer, leaseId);
+        return failed;
+      }
+      leases.set(leaseId, { viewer, thread, serviceId, port, expiresAtMs });
       return { ...completed, result: { serviceId, lease: leaseId, port, expiresAtMs } };
     }
     return failed;
   };
   writes.tcpRenew = async ({ serviceId }, input, { authenticatedOrigin: viewer }) => {
-    if (!owns(viewer, serviceId, input)) return failed;
+    const lease = ownedLease(viewer, serviceId, input);
+    if (!lease) return failed;
     services.renew(viewer, input.lease);
     const expiresAtMs = BigInt(Date.now() + SERVICE_LEASE_MS);
-    leases.set(input.lease, { viewer, serviceId, port: input.port, expiresAtMs });
+    leases.set(input.lease, { ...lease, expiresAtMs });
     return { ...completed, result: { ...input, expiresAtMs } };
   };
   writes.tcpRelease = async ({ serviceId }, input, { authenticatedOrigin: viewer }) => {
-    if (!owns(viewer, serviceId, input)) return failed;
+    if (!ownedLease(viewer, serviceId, input, true)) return failed;
     services.release(viewer, input.lease);
     leases.delete(input.lease);
     return completed;
   };
+  writes.tcpRemove = async ({ serviceId }, input, { authenticatedOrigin: viewer }) => {
+    const lease = ownedLease(viewer, serviceId, input);
+    if (!lease) return failed;
+    const current = await services.list(lease.thread);
+    if (!current.some(service => service.serviceId === serviceId && service.port === input.port)) return failed;
+    // A release, renewal or visibility change can race the authoritative lookup.
+    if (ownedLease(viewer, serviceId, input) !== lease) return failed;
+    services.remove(lease.thread, serviceId);
+    // FederationServices removes this service for all viewers in the same turn.
+    for (const [id, entry] of leases) if (entry.serviceId === serviceId) leases.delete(id);
+    return completed;
+  };
+  return ownedLease;
 }
 
 function bindPty(pty: NonNullable<DesktopDomainOptions["pty"]>, writes: Partial<OwnerCommands>) {
@@ -715,7 +743,8 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   const target = read ? request.selector : request.target;
   const mask = read ? queries[request.tag].mask : commands[request.tag].mask;
   const capability = read ? queryBindings[request.tag][1] : commandBindings[request.tag][1];
-  if (!viewer || viewer === options.owner || (mask & ~context.grants)
+  if (("owner" in request && request.owner !== options.owner)
+    || !viewer || viewer === options.owner || (mask & ~context.grants)
     || ("owner" in target && target.owner !== options.owner)
     || !options.capabilities(viewer).includes(capability) || !options.authorize(context, request)) deny();
 }
@@ -745,11 +774,57 @@ function bindNavigation(nav: NonNullable<DesktopDomainOptions["navigation"]>, wr
   };
 }
 
+// The cutover composition requires all desktop services. Partial profiles
+// continue to use createDesktopDomainAdapter, which rejects unavailable work
+// before it can acquire a durable receipt.
+export type DesktopServices = Required<Pick<DesktopDomainOptions,
+  "registry" | "navigation" | "admin" | "recents" | "messagingPlatforms" | "factoryProjects"
+  | "inventory" | "projects" | "tcp" | "pty" | "input">>;
+
+export type PlatformReads = Omit<OwnerQueries,
+  "directoryRoots" | "threadBackends" | "threadAdmission" | "turnActive" | "mcpThreadConnections" | "mcpDescribe"
+  | "mcpServers" | "adminApplications" | "adminLoad" | "modelRecents" | "messagingPlatforms" | "factoryProjects"
+  | "gitStatus" | "gitWorkingState" | "gitPullRequests" | "tcpServices">;
+export type PlatformWrites = Omit<OwnerCommands,
+  "threadCreate" | "threadFork" | "threadRename" | "threadLock" | "threadTokenMiser" | "threadJobMonitor"
+  | "threadModel" | "mcpConfigure" | "environmentRun" | "environmentSet" | "turnInterrupt" | "turnStart"
+  | "turnQueue" | "turnSteer" | "modelRecord" | "threadSeen" | "directoryPin" | "threadSnooze" | "threadSettle"
+  | "gitClone" | "gitCancelClone" | "tcpLease" | "tcpRenew" | "tcpRelease" | "tcpRemove" | "ptyResize" | "ptyClose"
+  | "threadUndoRewind"
+  | "outpostModelSync" | "outpostUpdate" | "outpostShutdown">;
+
+export function createDesktopDomainDispatcher(options: DesktopDomainOptions & DesktopServices & {
+  reads: PlatformReads;
+  writes: PlatformWrites;
+}) {
+  return createDesktopDomainAdapter(options);
+}
+
 export function createDesktopDomainAdapter(options: DesktopDomainOptions): DomainDispatcher {
   const reads: Partial<OwnerQueries> = options.registry ? registryReads(options.registry) : {};
   const writes: Partial<OwnerCommands> = options.registry ? registryWrites(options.registry, options,
     (work, progress) => dispatcher.receipts.update(work, progress)) : {};
   const { admin, recents } = options;
+  const registry = options.registry;
+  if (registry) {
+    writes.threadUndoRewind = async (target, { requestId }, caller) => {
+      if (target.backend !== "claude") return failed;
+      let receipt;
+      try {
+        receipt = dispatcher.receipt({
+          tag: "thread.rewind", owner: options.owner, target, requestId, callerScope: caller.callerNamespace,
+        }, caller);
+      } catch (error) {
+        if (error instanceof CommandError) return failed;
+        throw error;
+      }
+      if (receipt.tag !== "thread.rewind" || receipt.outcome !== "completed" || !receipt.result) return failed;
+      const hex = Buffer.from(receipt.result.revision).toString("hex");
+      const rewindId = [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+      await registry.undoThreadRewind({ ...local(target), rewindId });
+      return completed;
+    };
+  }
   if (admin) {
     reads.adminApplications = async selector => {
       const { terminals, editors } = await admin.readApplications();
@@ -788,7 +863,7 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
   }
   if (options.inventory) bindGit(options, reads);
   if (options.projects) bindProjects(options.projects, reads, writes);
-  if (options.tcp) bindTcp(options.tcp, reads, writes);
+  const ownsLease = options.tcp && bindTcp(options.tcp, reads, writes);
   if (options.pty) bindPty(options.pty, writes);
   Object.assign(reads, options.reads);
   Object.assign(writes, options.writes);
@@ -827,6 +902,12 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
           check(options, context, command);
         } catch {
           return Promise.resolve(failed);
+        }
+        if (command.tag === "tcp.open" || command.tag === "tcp.close" || command.tag === "tcp.remove") {
+          const { serviceId } = command.target;
+          if (!ownsLease?.(context.authenticatedOrigin, serviceId, { serviceId, ...command.typedInput }, command.tag === "tcp.close")) {
+            return Promise.resolve(failed);
+          }
         }
         // Only widen at the correlated table lookup, as in DomainDispatcher.
         const handle = commandHandlers[command.tag] as (services: OwnerCommands, input: Dispatch,

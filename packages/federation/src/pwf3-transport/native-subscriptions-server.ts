@@ -14,6 +14,7 @@ import {
 
 const { SUB_OPEN, SUB_CLOSE, SUB_ACK, SUB_RESET, EVENT_BATCH } = Pwf3FrameType.EventStream;
 type Source = Pick<ReplayLog<unknown, unknown>, "current" | "follow">;
+type Registration = { source: Source; checks: Set<() => boolean> };
 
 export interface SubscriptionPolicy {
   localId: string;
@@ -29,7 +30,7 @@ function projection(caller: string, target: SubscriptionTarget, scope: DetCbor) 
 }
 
 export class NativeSubscriptionServer {
-  private readonly sources = new Map<string, Source>();
+  private readonly sources = new Map<string, Registration>();
   private readonly checks = new Set<() => boolean>();
 
   constructor(private readonly policy: SubscriptionPolicy) {}
@@ -45,11 +46,14 @@ export class NativeSubscriptionServer {
     const params = openParams({ subId: 0, topic, scope, resume: { epoch: 0n, seq: 0n } });
     const key = projection(caller, target, params.get(3)!);
     if (this.sources.has(key)) throw new Error("Duplicate subscription source");
-    this.sources.set(key, source);
+    // The same log may back several projections or be registered again
+    // after a detach. Only this registration owns its followers.
+    const registration: Registration = { source, checks: new Set() };
+    this.sources.set(key, registration);
     return () => {
-      if (this.sources.get(key) !== source) return;
+      if (this.sources.get(key) !== registration) return;
       this.sources.delete(key);
-      this.refresh();
+      for (const check of registration.checks) check();
     };
   }
 
@@ -101,7 +105,8 @@ export class NativeSubscriptionServer {
     if ((allowed & required) !== required) return reject(E.ERR_SCOPE_DENIED);
 
     const key = projection(identity.caller, target, wireScope!);
-    const source = owner === localId ? this.sources.get(key) : undefined;
+    const registration = owner === localId ? this.sources.get(key) : undefined;
+    const source = registration?.source;
     const upstream = () => {
       let error: E = E.ERR_PEER_OFFLINE;
       for (const next of this.policy.routes?.(owner) ?? []) {
@@ -124,6 +129,7 @@ export class NativeSubscriptionServer {
     const task = new AbortController();
     const stop = () => {
       this.checks.delete(check);
+      registration?.checks.delete(check);
       signal.removeEventListener("abort", stop);
       task.abort();
     };
@@ -147,10 +153,11 @@ export class NativeSubscriptionServer {
         const selected = upstream();
         if (typeof selected === "number") reset(selected);
         else if (selected.next !== leg.next) reset(E.ERR_PEER_DISCONNECTED);
-      } else if (this.sources.get(key) !== source) reset(E.ERR_CURSOR_EXPIRED);
+      } else if (this.sources.get(key) !== registration) reset(E.ERR_CURSOR_EXPIRED);
       return !task.signal.aborted;
     };
     this.checks.add(check);
+    registration?.checks.add(check);
     signal.addEventListener("abort", stop, { once: true });
     const send = (type: number, value: DetCbor) => {
       if (!check()) return;

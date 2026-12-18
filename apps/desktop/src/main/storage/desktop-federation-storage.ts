@@ -1,4 +1,6 @@
 import type { FederationStorage } from "@pwragent/shared/contracts/federation-storage";
+import type { CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
+import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
 import { getAppStateDb } from "../state/app-state";
 import { FederationStore } from "./federation-store";
 import { SqliteDurableTurnRequestStore } from "./durable-turn-request-store";
@@ -53,4 +55,7 @@ export function createFederationStorage(): FederationStorage {
 }
 export function createDurableTurnRequestStorage(): DurableTurnRequestStorage {
   return new SqliteDurableTurnRequestStore(getAppStateDb());
+}
+export function createPwf3CommandReceiptStore(): CommandReceiptStore {
+  return new SqliteCommandReceiptStore(getAppStateDb());
 }

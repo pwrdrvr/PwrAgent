@@ -7,6 +7,7 @@ import type { RunThreadTodoActionRequest, ThreadTodo } from "@pwragent/shared/co
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import type { Dispatch, Lookup } from "@pwragent/shared/contracts/pwf3-registry";
+import type { OwnerCommands } from "../app-server/pwf3-domain-dispatch";
 import type { DomainCommandRpc, DomainServer } from "./pwf3-domain-command-rpc";
 
 type Start = Extract<Dispatch, { tag: "todo.action" }>;
@@ -27,8 +28,58 @@ function operatorText(value: string) {
   return Buffer.from(value.slice(0, 2048)).toString("utf8");
 }
 
+export interface ReviewedTodoWorkflow {
+  get(id: string): ThreadTodo;
+  run(request: RunThreadTodoActionRequest): Promise<{ todo: ThreadTodo }>;
+}
+
+// Both owner entry points already hold a command receipt. Execute the
+// reviewed action once and return its full progress to that receipt.
+export async function runReviewedTodoStart(
+  target: Start["target"], typedInput: Start["typedInput"], workflow: ReviewedTodoWorkflow,
+): ReturnType<OwnerCommands["todoAction"]> {
+  const { start } = typedInput;
+  if (target.kind !== "thread" || !start || typedInput.actionId !== "start_thread") {
+    return { state: "completed", outcome: "failed" };
+  }
+  try {
+    const card = workflow.get(typedInput.itemId);
+    if (card.backend !== target.thread.backend || card.threadId !== target.thread.threadId
+      || !revision(card.updatedAt).equals(typedInput.revision)
+      || !(card.action?.type === "start_thread" || (card.action?.type === "send_message" && start.startNewThread))) {
+      return { state: "completed", outcome: "failed" };
+    }
+    const prompt = card.action.prompt;
+    if (!promptHash(prompt).equals(start.promptHash)) {
+      return { state: "completed", outcome: "failed",
+        result: { revision: typedInput.revision, result: "The proposal changed. Review the current card.", prelaunchRefusal: true } };
+    }
+    const { todo } = await workflow.run({
+      id: card.id, seenPrompt: prompt, seenExecutionMode: start.executionMode,
+      seenNativeAccessMode: start.nativeAccessMode, startOnInstanceId: start.instanceId,
+      cyberAccessProgram: start.program, modelSettings: { backend: "codex", model: start.model, reasoningEffort: start.reasoningEffort },
+      workMode: start.workMode, speed: start.speed, environment: start.environment, placement: start.placement,
+      startNewThread: start.startNewThread, allowOpenItems: start.allowOpenItems,
+    });
+    const message = todo.status === "done" ? todo.result : todo.error ?? todo.result;
+    return {
+      state: "completed", outcome: todo.status === "done" ? "completed" : "failed",
+      result: {
+        revision: revision(todo.updatedAt),
+        ...(todo.startedThread ? { startedThread: todo.startedThread } : {}),
+        ...(message ? { result: operatorText(message) } : {}),
+      },
+    };
+  } catch (error) {
+    if (!(error instanceof ThreadTodoError)) throw error;
+    return { state: "completed", outcome: "failed", result: {
+      revision: typedInput.revision, result: operatorText(error.message), prelaunchRefusal: true,
+    } };
+  }
+}
+
 export function reviewedTodoOwner(owner: string, store: () => CommandReceiptStore,
-  get: (id: string) => ThreadTodo, run: (request: RunThreadTodoActionRequest) => Promise<{ todo: ThreadTodo }>,
+  get: ReviewedTodoWorkflow["get"], run: ReviewedTodoWorkflow["run"],
 ): NonNullable<DomainServer["owner"]> {
   let receipts: CommandReceipts | undefined;
   const ledger = () => receipts ??= new CommandReceipts(owner, store(), encodeCbor);
@@ -42,44 +93,7 @@ export function reviewedTodoOwner(owner: string, store: () => CommandReceiptStor
       if (request.tag !== "todo.action" || !request.typedInput.start || request.target.kind !== "thread") {
         throw new CommandError(E.ERR_INVALID_REQUEST);
       }
-      const { target, typedInput } = request;
-      const start = request.typedInput.start;
-      return ledger().dispatch(caller, request, async () => {
-        try {
-          const card = get(typedInput.itemId);
-          if (card.backend !== target.thread.backend || card.threadId !== target.thread.threadId
-            || !revision(card.updatedAt).equals(typedInput.revision)
-            || !(card.action?.type === "start_thread" || (card.action?.type === "send_message" && start.startNewThread))) {
-            return { state: "completed", outcome: "failed" };
-          }
-          const prompt = card.action.prompt;
-          if (!promptHash(prompt).equals(start.promptHash)) {
-            return { state: "completed", outcome: "failed",
-              result: { revision: typedInput.revision, result: "The proposal changed. Review the current card.", prelaunchRefusal: true } };
-          }
-          const { todo } = await run({
-            id: card.id, seenPrompt: prompt, seenExecutionMode: start.executionMode,
-            seenNativeAccessMode: start.nativeAccessMode, startOnInstanceId: start.instanceId,
-            cyberAccessProgram: start.program, modelSettings: { backend: "codex", model: start.model, reasoningEffort: start.reasoningEffort },
-            workMode: start.workMode, speed: start.speed, environment: start.environment, placement: start.placement,
-            startNewThread: start.startNewThread, allowOpenItems: start.allowOpenItems,
-          });
-          const message = todo.status === "done" ? todo.result : todo.error ?? todo.result;
-          return {
-            state: "completed", outcome: todo.status === "done" ? "completed" : "failed",
-            result: {
-              revision: revision(todo.updatedAt),
-              ...(todo.startedThread ? { startedThread: todo.startedThread } : {}),
-              ...(message ? { result: operatorText(message) } : {}),
-            },
-          };
-        } catch (error) {
-          if (!(error instanceof ThreadTodoError)) throw error;
-          return { state: "completed", outcome: "failed", result: {
-            revision: typedInput.revision, result: operatorText(error.message), prelaunchRefusal: true,
-          } };
-        }
-      });
+      return ledger().dispatch(caller, request, () => runReviewedTodoStart(request.target, request.typedInput, { get, run }));
     },
   };
 }
