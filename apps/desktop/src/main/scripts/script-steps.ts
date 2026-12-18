@@ -78,6 +78,7 @@ export function scriptSteps(
   capabilities: ScriptCapabilities, caller: ScriptCaller, record: ScriptRunRecord, signal: AbortSignal,
   deadline: number, dispatch: Dispatch, clean: (value: unknown) => unknown, journal?: ScriptJournal,
 ) {
+  journal?.restore(record);
   const labels = new Set<string>();
   let reserved = false;
   const remaining = () => Math.max(1, Math.floor(deadline - performance.now()));
@@ -141,18 +142,24 @@ export function scriptSteps(
     const claim = journal?.claim(label, kind, config, paid);
     if (claim?.replay) return claim.value;
     let value: unknown;
+    let tools = 0;
     try {
-      value = clean(await execute(kind, spec, claim?.id ?? randomUUID(), !!claim?.reattach));
+      // The dispatcher accounts tool attempts synchronously. Snapshot the
+      // delta before yielding so a sibling can never charge this label.
+      const before = record.toolCallCount;
+      const pending = execute(kind, spec, claim?.id ?? randomUUID(), !!claim?.reattach);
+      tools = record.toolCallCount - before;
+      value = clean(await pending);
     } catch (error) {
       signal.throwIfAborted();
       const code = error instanceof StepError ? error.code : callError(error);
       if (code === "UNKNOWN_OPERATION") throw error;
-      claim?.finish({ ok: false, code });
+      claim?.finish({ ok: false, code }, tools);
       throw new StepError(code);
     }
     signal.throwIfAborted();
     // A storage failure after dispatch is not a recorded effect failure.
-    claim?.finish({ ok: true, value });
+    claim?.finish({ ok: true, value }, tools);
     return value;
   };
 }

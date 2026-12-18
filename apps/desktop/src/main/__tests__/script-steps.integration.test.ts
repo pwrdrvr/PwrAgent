@@ -1,9 +1,10 @@
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
 import { StaleWorkflowCheckpoint, type WorkflowRun, type WorkflowStep } from "@pwragent/owner-core/workflow-graph-engine";
 import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
-import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
+import { WorkflowGraphStore, type WorkflowEntry } from "@pwragent/sqlite-storage/workflow-graph-store";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
 import { AgentToolMcpServer } from "../agent-tools/agent-tool-mcp-server";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
@@ -12,6 +13,7 @@ import { ScriptService } from "../scripts/script-service";
 import { compileScript } from "../scripts/script-worker";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { workflowScriptJournal } from "../workflows/workflow-script-journal";
 import { WorkflowService } from "../workflows/workflow-service";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
@@ -23,7 +25,13 @@ it("reconstructs a pinned guest twice from its labeled success and caught failur
   const { dbPath, tempDir } = createTempStateDb("script-step-");
   const nested = vi.fn(async () => ({ number: 7 }));
   const prompt = vi.fn(async () => { throw Error("private provider error"); });
+  const route = { original: { backend: "codex" }, effective: { backend: "codex" }, matchedRuleIds: ["rule"],
+    matchedRules: [{ id: "rule", version: 1 }], changed: false, auditReason: "unchanged", diagnostics: [] };
   const host = {
+    turnRouting: {
+      groupSelection: () => ({}),
+      admitSelection: async ({ report }: { report: (value: typeof route) => void }) => { report(route); return route; },
+    },
     getThreadAgentMetadata: async () => ({}), resolveAgentCallerExecutionMode: async () => "full-access",
     resolveThreadFileAccessRoots: async () => [tempDir], callScriptTool: nested, generateStructuredObject: prompt,
   } as unknown as DesktopBackendRegistry;
@@ -73,6 +81,12 @@ it("reconstructs a pinned guest twice from its labeled success and caught failur
     });
     const original = await owner.terminal;
     expect(original).toMatchObject({ status: "succeeded", count: 1 });
+    // Simulate process loss before parent history insertion. A reconstructed
+    // record must carry exactly the counters and receipts of a live guest.
+    const runs = (slug: string) => owner.scripts.handle("script_runs", { slug }, { ...actor, transport: "mcp" });
+    const [live] = await runs("parent") as { runId: string }[];
+    expect(live).toMatchObject({ toolCallCount: 1, agentPromptCount: 1, prompts: [expect.anything()], routes: [route] });
+    owner.db.raw.prepare("DELETE FROM script_runs WHERE json_extract(metadata, '$.runId') = ?").run(live!.runId);
     for (const crash of [true, false]) {
       // Lose just the outer result, as if the process died between the final
       // labeled call and the guest returning to the workflow owner.
@@ -88,12 +102,13 @@ it("reconstructs a pinned guest twice from its labeled success and caught failur
       expect(nested).toHaveBeenCalledOnce();
       expect(prompt).toHaveBeenCalledOnce();
     }
-    const runs = (slug: string) => owner.scripts.handle("script_runs", { slug }, { ...actor, transport: "mcp" });
     const parents = await runs("parent") as { runId: string }[];
-    expect(parents).toHaveLength(1);
+    expect(parents).toEqual([{ ...live, durationMs: expect.any(Number) }]);
     expect(await runs("inner")).toMatchObject([{ parentRunId: parents[0]!.runId, revision: child.revision }]);
     const history = owner.store.runs(actor, original.id);
     expect(history.steps![0]!.accounting).toMatchObject([{ estimatedMicros: 100000 }]);
+    expect(history.steps![0]!.prompts).toHaveLength(1);
+    expect(history.steps![0]!.routes).toHaveLength(1);
     expect(owner.db.raw.prepare("SELECT id FROM automation_savings WHERE run_id = ?").all(original.id)).toHaveLength(1);
     expect(JSON.stringify(owner.db.raw.prepare("SELECT * FROM workflow_action_journal").all())).not.toContain("private");
     expectSqliteWriteBudget({ scenario: "workflow-script-steps", note: "Pinned nested success and paid failure before lost graph checkpoint", writes });
@@ -104,13 +119,17 @@ it("reconstructs a pinned guest twice from its labeled success and caught failur
   }
 });
 
-it("reattaches a waiting task by the owner claim without another submission or a renewed deadline", async () => {
+it.each(["reattach", "after-label", "mixed", "cancel", "retire"] as const)("keeps task ownership across %s", async scenario => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const { dbPath, tempDir } = createTempStateDb("script-step-task-");
   const turn = { ...actor, threadId: "worker", turnId: "answer" };
   const handoff = vi.fn(async () => turn);
   const admission = Promise.withResolvers<void>();
   const requests: string[] = [];
+  const labeled = Promise.withResolvers<void>();
+  const late = Promise.withResolvers<void>();
+  let answerFile: string | undefined;
+  let runId: string | undefined;
 
   function open(ready: boolean) {
     const db = StateDb.open(dbPath);
@@ -118,7 +137,17 @@ it("reattaches a waiting task by the owner claim without another submission or a
     class Store extends WorkflowGraphStore {
       override save(run: WorkflowRun, ...steps: WorkflowStep[]) {
         super.save(run, ...steps);
-        if (["failed", "succeeded"].includes(run.status)) terminal.resolve(run);
+        runId = run.id;
+        if (["failed", "succeeded", "cancelled"].includes(run.status)) terminal.resolve(run);
+      }
+      override transitionTask(...args: Parameters<WorkflowGraphStore["transitionTask"]>): WorkflowEntry {
+        const next = super.transitionTask(...args);
+        if (next.kind === "handoff" && args[2].result) {
+          answerFile = path.join(tempDir, "graphs", args[2].result);
+          late.resolve();
+        }
+        if (next.scriptTask && next.status === "completed") labeled.resolve();
+        return next;
       }
       override recover() { return super.recover(() => false); }
       override pendingTasks() { return super.pendingTasks(() => false); }
@@ -157,13 +186,14 @@ it("reattaches a waiting task by the owner claim without another submission or a
     } };
   }
 
-  let owner = open(false);
+  let owner = open(scenario !== "reattach" && scenario !== "cancel");
   try {
-    owner.registry.upsert({ slug: "task", capabilities: { tools: ["workflow_task_start"] },
+    owner.registry.upsert({ slug: "task", capabilities: { tools: ["workflow_task_start"], kv: scenario === "mixed" },
       source: `export default async function(ctx) {
         const result = await ctx.step.agentTask("answer", { task: "Check", timeoutMs: 20000,
           outputSchema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } });
         if (!result.ok) throw Error("missing structured answer");
+        ${scenario === "mixed" ? 'await ctx.kv.set("ok", result.ok);' : ""}
         return result;
       }` });
     owner.store.publish({ id: "probe", slug: "probe", version: 1, inputs: {},
@@ -173,13 +203,39 @@ it("reattaches a waiting task by the owner claim without another submission or a
     const { writes } = await measureSqliteWrites(async () => {
       await owner.service.handle("workflow_trigger", { slug: "probe", input: {} }, { ...actor, transport: "mcp" });
       expect(await Promise.race([admission.promise, owner.terminal])).toBeUndefined();
+      if (scenario === "mixed" || scenario === "retire") await owner.terminal;
+      if (scenario === "cancel") {
+        await owner.service.handle("workflow_cancel", { runId }, { ...actor, transport: "mcp" });
+        expect((await owner.terminal).status).toBe("cancelled");
+      }
     });
     const handle = () => owner.db.raw.prepare(`SELECT task, json_extract(metadata, '$.deadline') AS deadline
       FROM workflow_action_journal WHERE json_extract(metadata, '$.kind') = 'handoff'`).get() as { task: string; deadline: number };
     const initial = handle();
-    await owner.close();
-    owner = open(true);
-    owner.service.start();
+    if (scenario === "after-label") {
+      // Stop after the result commits and before the guest can reply.
+      expect(await Promise.race([labeled.promise, owner.terminal])).toBeUndefined();
+    }
+    if (scenario !== "mixed" && scenario !== "retire") {
+      await owner.close();
+      owner = open(true);
+      owner.service.start();
+    }
+    if (scenario === "cancel") {
+      expect(owner.store.pendingTasks()).toEqual([]);
+      expectSqliteWriteBudget({ scenario: "workflow-script-cancel", note: "Cancel admitted task and retire abandoned script label", writes });
+      // Model the observer outliving the graph. Only the handoff was still
+      // running at this cut. Its private answer has no remaining consumer.
+      owner.db.raw.prepare(`UPDATE workflow_action_journal SET state = 'running',
+        metadata = json_set(metadata, '$.status', 'running') WHERE task = ?`).run(initial.task);
+      await owner.close();
+      owner = open(true);
+      owner.service.start();
+      await late.promise;
+      expect(owner.store.task(actor, initial.task).result).toBeUndefined();
+      expect(existsSync(answerFile!)).toBe(false);
+      return;
+    }
     const run = await owner.terminal;
     expect(run.status).toBe("succeeded");
     expect(handle()).toEqual(initial);
@@ -189,10 +245,75 @@ it("reattaches a waiting task by the owner claim without another submission or a
       { turn, taskId: initial.task, taskStatus: "completed" },
     ]);
     expect(owner.store.savings().workflowReceipts(run.id)).toHaveLength(1);
-    expectSqliteWriteBudget({ scenario: "workflow-script-task", note: "Claim graph script and admit its exact handoff turn", writes });
+    if (scenario === "mixed") {
+      expect(owner.db.raw.prepare("SELECT value FROM script_kv WHERE key = 'ok'").get()).toEqual({ value: "true" });
+      expect(owner.db.raw.prepare(`SELECT state, json_type(metadata, '$.script') AS proof FROM workflow_action_journal
+        WHERE run = ? AND json_extract(metadata, '$.stepId') = 'run'`).get(run.id)).toEqual({ state: "completed", proof: null });
+      expectSqliteWriteBudget({ scenario: "workflow-script-mixed", note: "Complete task, revoke replay proof and commit guest KV", writes });
+    }
+    if (scenario === "reattach") {
+      expectSqliteWriteBudget({ scenario: "workflow-script-task", note: "Claim graph script and admit its exact handoff turn", writes });
+    }
+    if (scenario === "retire") {
+      expect(owner.store.task(actor, initial.task).runId).toBe(run.id);
+      expect(answerFile).toBeDefined();
+      expect(owner.store.task(actor, initial.task).result).toBeUndefined();
+      expect(existsSync(answerFile!)).toBe(false);
+      expectSqliteWriteBudget({ scenario: "workflow-script-retire", note: "Checkpoint script result and retire its raw handoff payload", writes });
+    }
   } finally {
     await owner.close();
     removeTempStateDbDir(tempDir);
     vi.unstubAllEnvs();
+  }
+});
+
+it("charges grandchildren to the same eight-call limit after the fourth nested label commits", async () => {
+  const { dbPath, tempDir } = createTempStateDb("script-step-depth-");
+  const db = StateDb.open(dbPath);
+  try {
+    const stop = new AbortController();
+    let completions = 0;
+    class Store extends WorkflowGraphStore {
+      override transitionTask(...args: Parameters<WorkflowGraphStore["transitionTask"]>) {
+        const next = super.transitionTask(...args);
+        if (next.status === "completed" && ++completions === 4) stop.abort("shutdown");
+        return next;
+      }
+    }
+    const store = new Store(db, path.join(tempDir, "graphs"), []);
+    const registry = new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), [], compileScript);
+    const calls = vi.fn(async () => ({ number: 7 }));
+    const scripts = new ScriptService({
+      getThreadAgentMetadata: async () => ({}), resolveAgentCallerExecutionMode: async () => "full-access",
+      resolveThreadFileAccessRoots: async () => [tempDir], callScriptTool: calls,
+    } as unknown as DesktopBackendRegistry, registry);
+    const tools = ["get_forge_status"];
+    registry.upsert({ slug: "leaf", capabilities: { tools },
+      source: "export default async function(ctx) { return ctx.tools.get_forge_status({}); }" });
+    const leaf = JSON.stringify({ slug: "leaf", revision: registry.get("leaf").revision });
+    registry.upsert({ slug: "inner", capabilities: { tools, scripts: true },
+      source: `export default async function(ctx) { return ctx.scripts.run(${leaf}); }` });
+    const inner = JSON.stringify({ slug: "inner", revision: registry.get("inner").revision });
+    registry.upsert({ slug: "outer", capabilities: { tools, scripts: true },
+      source: `export default async function(ctx) {
+        for (let i = 0; i < 4; i++) await ctx.step.swarmScript("pair/" + i, ${inner});
+        return ctx.step.swarmScript("ninth", ${leaf}).catch(error => error.code);
+      }` });
+    const pin = { revision: registry.get("outer").revision };
+    const parent = store.claimTask({
+      actor, runId: "run", stepId: "step", seq: 1, iteration: 1, itemIndex: 0, version: 1,
+      deadline: Date.now() + 30000, taskId: "parent", kind: "action", detached: false, status: "dispatching",
+    });
+    const execute = (signal: AbortSignal) => scripts.workflow(actor, "outer", {}, signal, pin,
+      undefined, undefined, undefined, undefined, false, workflowScriptJournal(store, store.task(actor, parent.taskId),
+        { units: 0, estimatedMicros: 0, measuredMicros: 0, tokens: 0 }, {}, signal, vi.fn(), vi.fn(), vi.fn()));
+    await expect(execute(stop.signal)).rejects.toThrow("Workflow script failed");
+    expect(calls).toHaveBeenCalledTimes(4);
+    await expect(execute(new AbortController().signal)).resolves.toBe("CAPABILITY_DENIED");
+    expect(calls).toHaveBeenCalledTimes(4);
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
   }
 });

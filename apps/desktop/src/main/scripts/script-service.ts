@@ -192,7 +192,7 @@ export class ScriptService {
     }
     journal?.bind(script.revision, project, input);
     const execute = () => this.execute(script, project, actor, input, signal, {
-      workflow: true, pinned: !!pin?.revision, forge, journal, reportRoute,
+      workflow: true, pinned: !!pin?.revision, forge, journal, reportRoute, nestedBudget: journal?.nestedBudget,
       reportSpend: reportSpend && (usage => {
         reportSpend(usage);
         journal?.admitted();
@@ -201,7 +201,7 @@ export class ScriptService {
     const result = script.scope === "builtin" && slug === "pr-ci-classify"
       ? await this.ciHistory.classify(cursorProject(this.registry, project, actor, script), signal, execute, input)
       : await execute();
-    result.prompts?.forEach(receipt => reportPrompt?.(receipt));
+    result.prompts?.slice(journal?.publishedPrompts ?? 0).forEach(receipt => reportPrompt?.(receipt));
     if (!journal && !result.agentPromptCount && !result.decisionCallCount) {
       reportSpend?.({ measuredMicros: 0, tokens: 0, estimatedMicros: 0 });
     }

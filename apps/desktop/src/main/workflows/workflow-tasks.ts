@@ -38,7 +38,11 @@ class UnconfirmedTurn extends Error {
 export class WorkflowTasks {
   private readonly deadlines = new Map<string, NodeJS.Timeout>();
   private readonly active = new Map<string, Active>();
-  private readonly scriptAdmissions = new Map<string, (turn: WorkflowActor, taskId: string) => void>();
+  private readonly scriptAdmissions = new Map<string, {
+    parent: WorkflowEntry;
+    labelId: string;
+    listener: (turn: WorkflowActor, taskId: string) => void;
+  }>();
 
   constructor(
     private readonly store: WorkflowGraphStore,
@@ -56,8 +60,9 @@ export class WorkflowTasks {
 
   recover(alive: (pid: number) => boolean) {
     for (const entry of this.store.pendingTasks(alive)) {
-      if (entry.kind === "action" && entry.script && entry.status === "running") continue;
-      if (entry.scriptTask && this.store.scriptHandoff(entry.actor, entry.taskId)) continue;
+      if (entry.kind === "action" && entry.script && this.store.canResumeScript(entry)) continue;
+      if (entry.scriptTask && entry.scriptParent && this.store.canResumeScript(entry)
+        && this.store.scriptHandoff(entry.actor, entry.taskId)) continue;
       if (entry.status === "dispatching" || entry.kind === "action") {
         this.store.transitionTask(entry, "unknown", {});
       } else if (entry.deadline <= this.now() || entry.detached || entry.kind === "handoff") {
@@ -221,7 +226,11 @@ export class WorkflowTasks {
           receipt.turn = turn;
           if (effective && receipt.requested) receipt.requested.effective = effective;
         }
-        entry = this.store.transitionTask(entry, "running", { turn, receipt, evidence }, () => accepted?.(turn, effective));
+        const admitted = this.store.transitionTask(entry, "running", { turn, receipt, evidence }, () => accepted?.(turn, effective));
+        // The script journal holds this action object too. Admission and
+        // revoking replay permission must advance the same state for finish.
+        if (entry.kind === "action") Object.assign(entry, admitted);
+        else entry = admitted;
         // Another owner can cancel through the shared profile while the
         // provider is still accepting the request.
         if (entry.status === "cancelled" || entry.status === "timeout") stop.abort(entry.status);
@@ -376,7 +385,7 @@ export class WorkflowTasks {
               ? workflowScriptJournal(this.store, current, receipt, evidence, abort, admit,
                 (id, listener) => {
                   const key = this.admissionKey(actor, "s-" + id);
-                  this.scriptAdmissions.set(key, listener);
+                  this.scriptAdmissions.set(key, { listener, parent: current, labelId: id });
                   return () => this.scriptAdmissions.delete(key);
                 }, id => this.resumeScriptTask(actor, id, abort)) : undefined),
         (turn, effective) => {
@@ -421,13 +430,19 @@ export class WorkflowTasks {
     workflowCheck(waitForCompletion === undefined || typeof waitForCompletion === "boolean", "wait mode");
     workflowCheck(typeof task.task === "string" && task.task.trim(), "task description");
     const duration = workflowNumber(timeoutMs, 604_800_000);
+    const key = workflowKey(stepId);
+    const admission = this.scriptAdmissions.get(this.admissionKey(actor, key));
+    // Only the owner can associate a handoff with a graph occurrence. Its
+    // private answer then retires with that checkpoint, unlike a direct task.
+    const parent = admission?.parent;
     const entry: WorkflowEntry = {
-      taskId: randomUUID(), actor, kind: "handoff", seq: 1, status: "dispatching",
-      runId: "handoff:" + actor.turnId, stepId: workflowKey(stepId), version: 1, iteration: 1, itemIndex: 0,
+      taskId: randomUUID(), actor, kind: "handoff", seq: parent?.seq ?? 1, status: "dispatching",
+      runId: parent?.runId ?? "handoff:" + actor.turnId, stepId: key, version: parent?.version ?? 1,
+      iteration: parent?.iteration ?? 1, itemIndex: parent?.itemIndex ?? 0,
+      ...(admission ? { scriptLabel: admission.labelId } : {}),
       deadline: this.now() + duration, detached: waitForCompletion === false,
       fingerprint: createHash("sha256").update(canonicalJson([task, duration, waitForCompletion !== false])).digest("hex"),
     };
-    const onAdmission = this.scriptAdmissions.get(this.admissionKey(actor, entry.stepId));
     return this.execute(entry, async (abort, admit, redirect) => {
       await this.check(entry);
       abort.throwIfAborted();
@@ -443,6 +458,6 @@ export class WorkflowTasks {
       const turn = { backend, threadId, turnId };
       admit(turn);
       return this.resume({ ...entry, turn }, abort);
-    }, onAdmission && (turn => onAdmission(turn, entry.taskId)), signal) as Promise<WorkflowTaskDetail & { output?: unknown }>;
+    }, admission && (turn => admission.listener(turn, entry.taskId)), signal) as Promise<WorkflowTaskDetail & { output?: unknown }>;
   }
 }

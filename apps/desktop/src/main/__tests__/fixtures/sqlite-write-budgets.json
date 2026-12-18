@@ -1,6 +1,9 @@
 {
-  "workflow-script-task": {"commits": 7, "note": "Claim graph script and admit its exact handoff turn", "observedWalBytes": 131840, "rowsChanged": 10, "statements": 10},
-  "workflow-script-steps": {"commits": 13, "note": "Pinned nested success and paid failure before lost graph checkpoint", "observedWalBytes": 189520, "rowsChanged": 14, "statements": 16},
+  "workflow-script-retire": {"commits": 12, "note": "Checkpoint script result and retire its raw handoff payload", "observedWalBytes": 218360, "rowsChanged": 20, "statements": 21},
+  "workflow-script-cancel": {"commits": 10, "note": "Cancel admitted task and retire abandoned script label", "observedWalBytes": 193640, "rowsChanged": 15, "statements": 15},
+  "workflow-script-mixed": {"commits": 13, "note": "Complete task, revoke replay proof and commit guest KV", "observedWalBytes": 234840, "rowsChanged": 22, "statements": 23},
+  "workflow-script-task": {"commits": 7, "note": "Claim graph script and admit its exact handoff turn", "observedWalBytes": 135960, "rowsChanged": 10, "statements": 10},
+  "workflow-script-steps": {"commits": 13, "note": "Pinned nested success and paid failure before lost graph checkpoint", "observedWalBytes": 206000, "rowsChanged": 14, "statements": 16},
   "native-reviewed-daybreak-start": {"commits": 3, "note": "Durable acceptance, dispatch and terminal receipt for one reviewed to-do start.", "observedWalBytes": 24752, "rowsChanged": 3, "statements": 4},
   "workflow-connector-read": {"commits": 0, "note": "Inspect pinned grants from MCP and desktop", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "workflow-handoff-replay": {"commits": 0, "note": "Reattach, inspect and cancel a terminal task", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},

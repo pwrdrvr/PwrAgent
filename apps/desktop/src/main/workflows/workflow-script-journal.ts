@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { canonicalJson } from "@pwragent/shared/openai-decisions";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import type { ScriptData } from "@pwragent/shared/scripts";
+import type { ScriptData, ScriptRunRecord } from "@pwragent/shared/scripts";
 import type { WorkflowAccounting, WorkflowActor } from "@pwragent/owner-core/workflow-graph-engine";
 import type { WorkflowEntry, WorkflowGraphStore } from "../storage/desktop-workflow-graph-storage";
 import type { ScriptError } from "../scripts/script-bridge";
@@ -17,7 +17,7 @@ function digest(value: unknown) {
 // label uses the same transactional claim and private file lifecycle as a
 // graph item. No script-controlled strings become paths or metadata keys.
 export function workflowScriptJournal(
-  store: Pick<WorkflowGraphStore, "claimTask" | "transitionTask" | "write" | "read" | "discardTaskResult">,
+  store: Pick<WorkflowGraphStore, "scriptClaims" | "claimTask" | "transitionTask" | "write" | "read" | "discardTaskResult">,
   parent: WorkflowEntry, receipt: WorkflowAccounting, evidence: WorkflowEntry["evidence"], signal: AbortSignal,
   accepted: (turn: WorkflowActor) => void,
   observe: (id: string, listener: (turn: WorkflowActor, taskId: string) => void) => () => void,
@@ -29,6 +29,42 @@ export function workflowScriptJournal(
   let invocation: string | undefined;
   let entered = false;
   let unsafe = false;
+  let record: ScriptRunRecord | undefined;
+  const nestedBudget = { remaining: 8 };
+  const outstanding = new Set<string>();
+  const recorded = new Set<string>();
+
+  function inference() {
+    if (!record) return;
+    const { agentPromptCount, decisionCallCount, decisionSpend, prompts, routes } = record;
+    return { agentPromptCount, decisionCallCount, decisionSpend, prompts, routes };
+  }
+
+  // Per-label tool deltas add once. A bounded invocation has a single
+  // inference, so its terminal snapshot replaces the admission estimate.
+  function restore(target: ScriptRunRecord) {
+    record = target;
+    if (!recovering) return;
+    let paid = parent.script?.admission;
+    for (const entry of store.scriptClaims(parent)) {
+      recorded.add(entry.stepId);
+      if (!entry.result || (entry.status !== "completed" && entry.status !== "failed")) {
+        outstanding.add(entry.stepId);
+        continue;
+      }
+      const progress = entry.scriptProgress;
+      if (!progress) uncertain();
+      nestedBudget.remaining = Math.min(nestedBudget.remaining, progress.nestedRemaining);
+      target.toolCallCount += progress.tools;
+      if (progress.inference) paid = progress.inference;
+      if (progress.taskStatus) receipt.taskStatus = progress.taskStatus;
+    }
+    if (paid) {
+      const { routes, ...counters } = paid;
+      Object.assign(target, counters);
+      if (routes) (target.routes ??= []).push(...routes);
+    }
+  }
 
   function uncertain(): never {
     unsafe = true;
@@ -37,11 +73,8 @@ export function workflowScriptJournal(
 
   function persist(script: WorkflowEntry["script"]) {
     signal.throwIfAborted();
-    const status = script ? "running" : "dispatching";
-    const next = store.transitionTask(parent, status, { script, receipt, evidence });
-    if (next.status !== status || next.script?.invocation !== script?.invocation) {
-      throw new StepError("STEP_UNCERTAIN");
-    }
+    const next = store.transitionTask(parent, "running", { script, receipt, evidence });
+    if (next.status !== "running" || next.script?.invocation !== script?.invocation) uncertain();
     Object.assign(parent, next);
   }
 
@@ -56,6 +89,9 @@ export function workflowScriptJournal(
 
   return {
     runId: parent.taskId,
+    publishedPrompts: parent.evidence?.prompts?.length ?? 0,
+    nestedBudget,
+    restore,
     recovering,
     bind(revision: string, project: string, input: unknown) {
       invocation = digest([runId, stepId, version, seq, iteration, itemIndex, revision, project, input]);
@@ -72,7 +108,7 @@ export function workflowScriptJournal(
       const release = observe(id, admit);
       let answer: ScriptData;
       try {
-        answer = (reattach ? await resume(id) : await start()) as ScriptData;
+        answer = (reattach ? await resume(id).catch(uncertain) : await start()) as ScriptData;
       } finally {
         release();
       }
@@ -87,15 +123,17 @@ export function workflowScriptJournal(
       return answer;
     },
     admitted() {
-      if (parent.script) persist(parent.script);
+      if (parent.script) persist({ ...parent.script, admission: inference() });
     },
     verify() {
-      if (unsafe || (recovering && !entered)) throw new StepError("STEP_UNCERTAIN");
+      if (unsafe || outstanding.size || (recovering && !entered)) uncertain();
     },
     claim(label: string, kind: string, config: unknown, paid: boolean) {
       signal.throwIfAborted();
       if (!invocation || unsafe) uncertain();
       const fingerprint = digest([kind, label, config]);
+      const key = "script:" + digest([invocation, label]);
+      if (outstanding.size && !recorded.has(key)) uncertain();
       if (paid && parent.script?.paid && parent.script.paid !== fingerprint) throw new StepError("STEP_CONFLICT");
       if (!mixed && (!parent.script || (paid && !parent.script.paid))) {
         persist({ invocation, ...(paid ? { paid: fingerprint } : {}) });
@@ -104,7 +142,7 @@ export function workflowScriptJournal(
       const request: WorkflowEntry = {
         actor, runId, version, seq, iteration, itemIndex, deadline,
         ...(kind === "agentTask" ? { scriptTask: true } : {}),
-        stepId: "script:" + digest([invocation, label]), fingerprint,
+        stepId: key, fingerprint, scriptParent: parent.taskId,
         kind: "action", status: "dispatching", detached: false, taskId: randomUUID(),
       };
       const entry = store.claimTask(request);
@@ -127,12 +165,23 @@ export function workflowScriptJournal(
       return {
         replay: false as const,
         id: entry.taskId, reattach,
-        finish(outcome: Outcome) {
+        finish(outcome: Outcome, tools: number) {
           signal.throwIfAborted();
+          if (!outcome.ok && outcome.code === "STEP_UNCERTAIN") uncertain();
           try {
             const result = store.write(outcome);
-            const next = store.transitionTask(entry, outcome.ok ? "completed" : "failed", { result });
-            if (next.result === result) return;
+            const next = store.transitionTask(entry, outcome.ok ? "completed" : "failed", {
+              result,
+              scriptProgress: {
+                tools, nestedRemaining: nestedBudget.remaining,
+                inference: paid ? inference() : undefined,
+                taskStatus: entry.scriptTask ? receipt.taskStatus : undefined,
+              },
+            });
+            if (next.result === result) {
+              outstanding.delete(entry.stepId);
+              return;
+            }
             store.discardTaskResult(result);
           } catch {
             // An ambiguous commit may own the file. Never unlink or retry it.

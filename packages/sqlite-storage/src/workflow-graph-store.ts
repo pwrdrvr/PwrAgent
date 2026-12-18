@@ -1,4 +1,5 @@
 import { workflowSpend } from "@pwragent/owner-core/automation-savings-ledger";
+import type { ScriptRunRecord } from "@pwragent/shared/scripts";
 import type { SavingsRequest } from "@pwragent/shared/automation-savings";
 import { WorkflowSetupStore, workflowScope as scope } from "./workflow-setup-store";
 import fs from "node:fs";
@@ -63,6 +64,8 @@ export const WORKFLOW_GRAPH_SCHEMA = `
     UNIQUE(scope, identity)
   );
   CREATE INDEX IF NOT EXISTS workflow_action_step ON workflow_action_journal(run, json_extract(metadata, '$.seq'));
+  CREATE INDEX IF NOT EXISTS workflow_script_parent ON workflow_action_journal(json_extract(metadata, '$.scriptParent'))
+    WHERE json_extract(metadata, '$.scriptParent') IS NOT NULL;
   CREATE INDEX IF NOT EXISTS workflow_action_pending ON workflow_action_journal(owner)
     WHERE state IN ('dispatching', 'running');
   CREATE TABLE IF NOT EXISTS workflow_graph_steps (
@@ -70,6 +73,8 @@ export const WORKFLOW_GRAPH_SCHEMA = `
     PRIMARY KEY (run, seq)
   ) WITHOUT ROWID;
 `;
+
+type ScriptInference = Pick<ScriptRunRecord, "agentPromptCount" | "decisionCallCount" | "decisionSpend" | "prompts" | "routes">;
 
 export type WorkflowEntry = WorkflowTaskDetail & {
   actor: WorkflowActor;
@@ -83,8 +88,16 @@ export type WorkflowEntry = WorkflowTaskDetail & {
   fingerprint?: string;
   // Only pinned guests that have used exclusively journaled operations
   // may be reconstructed. These digests never contain guest payloads.
-  script?: { invocation: string; paid?: string };
+  script?: { invocation: string; paid?: string; admission?: ScriptInference };
+  scriptParent?: string;
   scriptTask?: true;
+  scriptLabel?: string;
+  scriptProgress?: {
+    nestedRemaining: number;
+    tools: number;
+    inference?: ScriptInference;
+    taskStatus?: WorkflowTaskStatus;
+  };
   project?: string;
 };
 
@@ -139,8 +152,26 @@ export class WorkflowGraphStore implements WorkflowStore {
     }).immediate();
   }
 
+  // One indexed read per reconstructed guest. Do not scan sibling items
+  // in the same graph step when replaying a large foreach.
+  scriptClaims(parent: WorkflowEntry): WorkflowEntry[] {
+    const rows = this.state.raw.prepare(`SELECT metadata FROM workflow_action_journal
+      WHERE json_extract(metadata, '$.scriptParent') = ? AND scope = ?`)
+      .all(parent.taskId, scope(parent.actor)) as { metadata: string }[];
+    return rows.map(row => JSON.parse(row.metadata));
+  }
+
+  canResumeScript(entry: WorkflowEntry) {
+    return !!this.state.raw.prepare(`SELECT 1 FROM workflow_action_journal j
+      JOIN workflow_graph_runs g ON g.id = j.run AND g.active = 1
+      WHERE j.task = ? AND j.scope = ? AND j.run = ? AND j.state = 'running'
+        AND json_type(j.metadata, '$.script') = 'object'`)
+      .get(entry.scriptParent ?? entry.taskId, scope(entry.actor), entry.runId);
+  }
+
   scriptHandoff(actor: WorkflowActor, id: string): WorkflowEntry | undefined {
-    const key = JSON.stringify(["handoff:" + actor.turnId, "s-" + id, 1, 0]);
+    const label = this.task(actor, id);
+    const key = JSON.stringify([label.runId, "s-" + id, label.iteration, label.itemIndex]);
     const row = this.state.raw.prepare("SELECT metadata FROM workflow_action_journal WHERE scope = ? AND identity = ?")
       .get(scope(actor), key) as { metadata: string } | undefined;
     return row && JSON.parse(row.metadata);
@@ -158,6 +189,13 @@ export class WorkflowGraphStore implements WorkflowStore {
     const db = this.state.raw;
     return db.transaction(() => {
       const next = { ...entry, ...patch, status };
+      // A recovered worker can complete after its graph has closed. Check
+      // ownership in this transaction so either retirement sees the result
+      // or the watcher discards its unpublished file.
+      if (next.scriptLabel && next.result && !db.prepare(`SELECT 1 FROM workflow_action_journal
+        WHERE task = ? AND run = ? AND state = 'dispatching'`).get(next.scriptLabel, next.runId)) {
+        delete next.result;
+      }
       const changed = db.prepare(`UPDATE workflow_action_journal SET state = ?, metadata = ?
         WHERE task = ? AND state = ? AND state IN ('dispatching', 'running')`)
         .run(status, JSON.stringify(next), entry.taskId, entry.status).changes;
@@ -330,12 +368,22 @@ export class WorkflowGraphStore implements WorkflowStore {
     const db = this.state.raw;
     const rows = seq === undefined
       ? db.prepare(`SELECT task, json_extract(metadata, '$.result') AS file FROM workflow_action_journal
-          WHERE run = ? AND json_type(metadata, '$.result') = 'text'`).all(id)
+          WHERE run = ? AND (json_type(metadata, '$.result') = 'text'
+            OR (state IN ('dispatching', 'running') AND json_extract(metadata, '$.scriptParent') IS NOT NULL))`).all(id)
       : db.prepare(`SELECT task, json_extract(metadata, '$.result') AS file FROM workflow_action_journal
-          WHERE run = ? AND json_extract(metadata, '$.seq') = ? AND json_type(metadata, '$.result') = 'text'`).all(id, seq);
+          WHERE run = ? AND json_extract(metadata, '$.seq') = ?
+            AND (json_type(metadata, '$.result') = 'text'
+              OR (state IN ('dispatching', 'running') AND json_extract(metadata, '$.scriptParent') IS NOT NULL))`).all(id, seq);
     if (!rows.length) return;
     const clear = db.prepare("UPDATE workflow_action_journal SET metadata = json_remove(metadata, '$.result') WHERE task = ?");
-    for (const row of rows as { task: string; file: string }[]) {
+    for (const row of rows as { task: string; file: string | null }[]) {
+      if (!row.file) {
+        // A cancelled or failed guest cannot settle an outstanding call.
+        // Retire the claim with its occurrence, without inventing an outcome.
+        db.prepare(`UPDATE workflow_action_journal SET state = 'unknown',
+          metadata = json_set(metadata, '$.status', 'unknown') WHERE task = ?`).run(row.task);
+        continue;
+      }
       clear.run(row.task);
       files.push(row.file);
     }
