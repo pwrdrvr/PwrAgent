@@ -1,5 +1,6 @@
 import { OPENAI_DECISIONS_MODEL } from "./openai-decisions";
 import type { FactoryChangeSummary, FactoryEvidenceSnapshot } from "./factory-projection";
+export type { FactoryMergeAssessment as FactoryRiskAssessment } from "./factory-autopilot";
 
 /**
  * Landing risk, after Warp's merge-risk rubric: five categories scored 1 (good)
@@ -12,29 +13,6 @@ export const RISK_CATEGORIES = ["impact", "verification", "rollback", "alignment
 export type RiskCategory = (typeof RISK_CATEGORIES)[number];
 export type RiskPoints = 1 | 2 | 3;
 export type RiskBand = "low" | "medium" | "high";
-
-export interface FactoryRiskAssessment {
-  status: "assessed" | "hold";
-  headOid: string;
-  baseOid: string;
-  band?: RiskBand;
-  reason: string;
-  protectedPaths: string[];
-  files: { path: string; previousPath?: string; additions: number; deletions: number }[];
-  additions?: number;
-  deletions?: number;
-  diffSha256?: string;
-  intent?: string;
-  tests: string[];
-  reviews: string[];
-  provider?: string;
-  model?: string;
-  fallback?: string;
-  routeReason?: string;
-  reservedUsd?: number;
-  spendUsd?: number;
-  spendStatus?: "estimated" | "unavailable";
-}
 
 export interface FactoryRiskAutomation {
   models?: { decision?: string };

@@ -1,4 +1,5 @@
 {
+  "factory-launch-landing": {"commits": 4, "note": "Record a PR Late publication, reserve one decision and retain an observation-only recommendation", "observedWalBytes": 70040, "rowsChanged": 6, "statements": 6},
   "factory-launch-denied": {"commits": 0, "note": "Read, paused, stale plan and exhausted launch budget", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "factory-launch-spend": {"commits": 2, "note": "Reserve and settle a decision once across duplicate callbacks", "observedWalBytes": 20600, "rowsChanged": 5, "statements": 5},
   "factory-project-setup-operator-save": {"commits": 1, "note": "Save project tracking, assignment and operator cost guarantees together", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},

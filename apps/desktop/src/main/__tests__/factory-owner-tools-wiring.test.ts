@@ -529,7 +529,10 @@ describe("wireOwnerFactoryTools production wiring", () => {
       policy,
     });
     if (mode === "pre-publication") {
-      const gate = { ...engine.readRun(PROJECT_KEY, armed.run.id)!.conditionalMergeGate!, reviewedHeadOid: HEAD_B };
+      const gate = {
+        ...engine.readRun(PROJECT_KEY, armed.run.id)!.conditionalMergeGate!,
+        publication: true, initialHeadOid: HEAD_B, publishedBaseOid: BASE_SHA, reviewedHeadOid: HEAD_B,
+      };
       engine.applyEvent(PROJECT_KEY, armed.run.id, { kind: "conditional_merge_updated", gate, at: ++clock });
       readFactoryProject.mockClear();
       await wired.conditionalMerge!.observeReviewSettled({ projectKey: PROJECT_KEY, prNumber: 42 });
