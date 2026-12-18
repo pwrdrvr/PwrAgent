@@ -11,7 +11,7 @@ import { HistoryProjection, type CaptureHistory, type HistoryRequest } from "../
 import { searchProjection, type ConsumeHit, type SearchIndex, type SearchRequest } from "../app-server/pwf3-search-projection";
 import { DomainCommandRpc, type DomainServer } from "./pwf3-domain-command-rpc";
 import { HistorySearchRpc, supportsHistorySearch, type HistorySearchOwner } from "./pwf3-history-search-rpc";
-import { validPath, type Routing } from "./pwf3-stream-relay";
+import { StreamRelay, validPath, type Routing } from "./pwf3-stream-relay";
 
 export interface NativeHost {
   routing?: Routing;
@@ -102,6 +102,7 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
     // A restored route starts a new grant lifetime, even on the same
     // gateway session. A prior viewer's gap cursors must not survive it.
     for (const session of peers.values()) {
+      StreamRelay.refresh(session);
       const owners = sessions.get(session)?.owners;
       if (!owners) continue;
       for (const [source, { path }] of owners) {
