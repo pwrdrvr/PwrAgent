@@ -244,7 +244,7 @@ it("does not call a quick sign-in not needed when the read stops", () =>
   replayRepair({ signIn: true, seen: { "sign-in": false, read: true }, end: "no-organization" }));
 
 it("marks exactly the repair steps that did not run as not needed, whatever the polls caught", async () => {
-  await fc.assert(fc.asyncProperty(repairRun, replayRepair), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+  await fc.assert(fc.asyncProperty(repairRun, replayRepair), { numRuns: 5 });
 });
 
 it("shows build-mismatch evidence beside a working link without blocking pairing", async () => {
