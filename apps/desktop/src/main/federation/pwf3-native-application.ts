@@ -101,8 +101,10 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
   function refresh() {
     // A restored route starts a new grant lifetime, even on the same
     // gateway session. A prior viewer's gap cursors must not survive it.
+    const relayRefresh = { next: (peer: string) => routing?.next(peer), cache: new Map<string, string | undefined>(),
+      checked: new Set<(skip?: Session) => void>() };
     for (const session of peers.values()) {
-      StreamRelay.refresh(session);
+      StreamRelay.refresh(session, relayRefresh);
       const owners = sessions.get(session)?.owners;
       if (!owners) continue;
       for (const [source, { path }] of owners) {

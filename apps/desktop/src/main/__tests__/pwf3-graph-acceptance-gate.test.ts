@@ -567,6 +567,141 @@ type Graph = Awaited<ReturnType<typeof graph>>;
 type Client = ReturnType<typeof contract>;
 const size = { ...thread, cols: 80, rows: 24 };
 
+it("checks each shared route once per relay refresh", () => {
+  const next = vi.fn((_peer: string) => "hop");
+  const sessions: Session[] = [];
+  for (let peer = 0; peer < 2; peer++) {
+    const left = {} as Session;
+    const right = {} as Session;
+    sessions.push(left, right);
+    const leftBindings = new Map();
+    const rightBindings = new Map();
+    for (let stream = 0; stream < 2; stream++) {
+      const allowed = (resolve = next) => resolve("peer-" + peer) === "hop";
+      const stop = vi.fn();
+      const binding = { peer: "peer-" + peer, kind: "relay.pty" as const, allowed, stop };
+      leftBindings.set(stream, binding);
+      rightBindings.set(stream, binding);
+    }
+    StreamRelay["routes"].set(left, leftBindings);
+    StreamRelay["routes"].set(right, rightBindings);
+  }
+  const context = { next, cache: new Map<string, string | undefined>(), checked: new Set<(skip?: Session) => void>() };
+  for (const session of sessions) StreamRelay.refresh(session, context);
+  expect(next).toHaveBeenCalledTimes(2);
+});
+
+it("matches a route lifetime model across shared hops, restoration, grants and disconnect", async () => {
+  const route = new Map([["A", "G1"], ["B", "G1"]]);
+  const grants = new Set(["A", "B"]);
+  const connection = new AbortController();
+  const sent = vi.fn(async () => {});
+  const makeLeg = () => ({
+    features: Pwf3CoreFeature.CORE_STREAM_RELAY,
+    signal: connection.signal,
+    streamSignal: () => connection.signal,
+    discardQueuedRealtime() {}, retireRelayStream() {}, send() {}, sendStream: sent,
+  }) as unknown as Session;
+  const left = makeLeg();
+  const right = makeLeg();
+  const relay = new StreamRelay({ full: () => true, direct: () => undefined, upstream: () => false, clear() {} });
+  const model: { peer: string; id: number; remote: number; active: boolean }[] = [];
+  const attach = (peer: string, id: number) => {
+    const remote = id + 1;
+    relay["bind"]({ session: left, id }, peer, "relay.pty", () => route.get(peer) === "G1" && grants.has(peer),
+      new AbortController(), { session: right, id: remote });
+    model.push({ peer, id, remote, active: true });
+  };
+  const refresh = () => {
+    for (const row of model) row.active &&= !connection.signal.aborted && route.get(row.peer) === "G1" && grants.has(row.peer);
+    StreamRelay.refresh(left);
+    StreamRelay.refresh(right);
+  };
+  const check = async () => {
+    for (const row of model) {
+      expect(StreamRelay["routes"].get(left)?.has(row.id) ?? false).toBe(row.active);
+      expect(StreamRelay["routes"].get(right)?.has(row.remote) ?? false).toBe(row.active);
+      const count = sent.mock.calls.length;
+      await relay.forward(left, { lane: 4, frameType: 1, flags: 0, streamId: row.id, payload: Buffer.of(1) });
+      expect(sent.mock.calls.length - count).toBe(Number(row.active));
+    }
+  };
+  attach("A", 0x40000001);
+  attach("B", 0x40000003);
+  await check();
+  route.delete("A"); refresh(); await check();
+  route.set("A", "G1"); refresh(); await check(); // The old binding stays retired on the restored hop.
+  attach("A", 0x40000005); await check();
+  route.set("B", "G2"); refresh(); await check();
+  grants.delete("A"); refresh(); await check();
+  connection.abort(); refresh(); await check();
+});
+
+it.each(["A", "G1"])("discards credit-blocked PTY data when the %s leg retires", async at => {
+  const net = await graph();
+  net.prefer(false);
+  const { pty } = contract(net.phone, net.a);
+  await pty.open(size);
+  const session = net.trace.sessions.find(s => s.localId === at && s.peer === (at === "A" ? "G1" : C))!;
+  const streamId = [...StreamRelay["routes"].get(session)!.keys()][0]!;
+  const before = net.trace.frames.length;
+  session["mux"].credit.change(4, streamId, 512 * KiB);
+  net.a.emit(1, Buffer.from("queued-before-retirement"));
+  await until(() => session["mux"]["lanes"][4]!.bytes > 0, "blocked PTY output");
+  net.prefer(true);
+  net.prefer(false);
+  session["mux"].credit.change(4, streamId, -512 * KiB);
+  session["flush"]();
+  await until(() => net.trace.frames.slice(before).some(f => f.from === at && f.lane === 4 && f.type === 6), "PTY reset");
+  expect(net.trace.frames.slice(before).filter(f => f.from === at && f.lane === 4 && f.type === 1)).toHaveLength(0);
+  expect(net.phone.output).not.toHaveBeenCalled();
+  expect(session.signal.aborted).toBe(false);
+  await pty.open(size);
+  net.a.emit(2, Buffer.from("fresh"));
+  await until(() => net.phone.output.mock.calls.length === 1, "fresh PTY output");
+});
+
+it("discards credit-blocked forwarded TCP data without closing the gateway link", async () => {
+  const output = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  const net = await graph({
+    async openRaw() {
+      return {
+        socket: {
+          async *[Symbol.asyncIterator]() {
+            await output.promise;
+            yield Buffer.from("stale-tcp");
+            await closed.promise;
+          },
+          write(_bytes: Uint8Array, done: (error?: Error) => void) { done(); },
+        },
+        check() {},
+        close() { closed.resolve(); },
+      } as unknown as Awaited<ReturnType<FederationServices["openRaw"]>>;
+    },
+  });
+  net.prefer(false);
+  const received = vi.fn();
+  await net.phone.app.connectTcp("A", "lease", 80, received);
+  const session = net.trace.sessions.find(s => s.localId === "G1" && s.peer === C)!;
+  await until(() => !!StreamRelay["routes"].get(session)?.size, "TCP relay binding");
+  const streamId = [...StreamRelay["routes"].get(session)!.keys()][0]!;
+  session["mux"].credit.change(4, streamId, 512 * KiB);
+  const before = net.trace.frames.length;
+  output.resolve();
+  await until(() => session["mux"]["lanes"][4]!.bytes > 0, "blocked TCP output");
+  net.prefer(true);
+  net.prefer(false);
+  session["mux"].credit.change(4, streamId, -512 * KiB);
+  session["flush"]();
+  await until(() => net.trace.frames.slice(before).some(f => f.from === "G1" && f.lane === 4 && f.type === 5), "TCP close");
+  expect(net.trace.frames.slice(before).filter(f => f.from === "G1" && f.lane === 4 && f.type === 4)).toHaveLength(0);
+  expect(received).not.toHaveBeenCalled();
+  expect(session.signal.aborted).toBe(false);
+  const status = ok(await net.phone.app.domain("A")!.read({ tag: "git.status", selector: { dirId: "dir" } }, budget, signal));
+  expect(status.typedState.headShaShort).toBe("head");
+});
+
 async function pendingTurn(net: Graph, client: Client, indirect: boolean, id: string, ref?: ResourceRef) {
   const { trace, a } = net;
   const block = trace.holdReply(indirect ? "G2" : "G1");
