@@ -1,5 +1,5 @@
 import { runFederationPairingHandshake, type PairingFetch } from "@pwragent/federation/federation-pairing";
-import { connectComputerEndpoint } from "@pwragent/shared/federation-pairing";
+import { connectComputerEndpoint, FEDERATION_PAIRING_TTL_MS } from "@pwragent/shared/federation-pairing";
 import type { CloudflareAccessOAuth, CloudflareAccessSession } from "./cloudflare-access-oauth";
 
 type Attempt = {
@@ -8,6 +8,7 @@ type Attempt = {
   endpoint: string;
   controller: AbortController;
   session?: CloudflareAccessSession;
+  expiresAt?: number;
   timer?: ReturnType<typeof setTimeout>;
 };
 
@@ -35,9 +36,19 @@ export class ConnectComputerJoin {
     this.attempt = undefined;
   }
 
+  // Timers can be delayed across suspend. Check the wall clock before both
+  // CPace requests and before committing the staged grant.
+  private expireStaleAttempt() {
+    const current = this.attempt;
+    if (current?.expiresAt !== undefined && Date.now() >= current.expiresAt) {
+      this.cancel(current.owner, current.id);
+    }
+  }
+
   async authorize(owner: number, id: string, address: string) {
     const endpoint = connectComputerEndpoint(address);
     if (!endpoint || typeof id !== "string" || !id || id.length > 100) throw new Error("Check the gateway address.");
+    this.expireStaleAttempt();
     if (this.attempt && this.attempt.owner !== owner) throw new Error("Finish pairing in the other window first.");
     this.clear();
     const attempt: Attempt = { owner, id, endpoint, controller: new AbortController() };
@@ -49,7 +60,11 @@ export class ConnectComputerJoin {
       attempt.controller.signal.throwIfAborted();
       if (attempt.session?.endpoint !== endpoint || !attempt.session.accessToken) throw new Error("Sign in to this gateway again.");
       // Do not retain an abandoned browser grant or expose it to the renderer.
-      attempt.timer = setTimeout(() => this.cancel(owner, id), 5 * 60_000);
+      const now = Date.now();
+      const lifetime = Math.min(FEDERATION_PAIRING_TTL_MS, (attempt.session.accessExpiresAt ?? Infinity) - now);
+      if (lifetime <= 0) throw new Error("Sign in to this gateway again.");
+      attempt.expiresAt = now + lifetime;
+      attempt.timer = setTimeout(() => this.cancel(owner, id), lifetime);
       attempt.timer.unref();
     } catch (error) {
       if (this.attempt === attempt) this.clear();
@@ -59,21 +74,28 @@ export class ConnectComputerJoin {
   }
 
   async join(owner: number, id: string, code: string): Promise<string> {
+    this.expireStaleAttempt();
     const attempt = this.attempt;
-    if (!attempt || attempt.owner !== owner || attempt.id !== id || !attempt.session?.accessToken
-      || (attempt.session.accessExpiresAt ?? Infinity) <= Date.now()) {
+    if (!attempt || attempt.owner !== owner || attempt.id !== id || !attempt.session?.accessToken) {
       throw new Error("Pairing sign-in expired. Start again to sign in.");
     }
     if (typeof code !== "string" || code.length > 64) throw new Error("Enter the short code shown on the gateway.");
     const { endpoint, controller } = attempt;
+    const checkAttempt = () => {
+      this.expireStaleAttempt();
+      if (controller.signal.aborted) throw new Error("Pairing cancelled or expired. Start again to sign in.");
+    };
     const result = await runFederationPairingHandshake({
       baseUrl: `https://${new URL(endpoint).hostname}/pwragent-federation/pair`,
       code,
       headers: { Authorization: `Bearer ${attempt.session.accessToken}` },
       signal: controller.signal,
-      fetchImpl: this.deps.fetch,
+      fetchImpl: (url, init) => {
+        checkAttempt();
+        return (this.deps.fetch ?? globalThis.fetch)(url, init);
+      },
     });
-    controller.signal.throwIfAborted();
+    checkAttempt();
     if (!result.ok) {
       switch (result.errorCode) {
         case "wrong-code":
@@ -93,7 +115,7 @@ export class ConnectComputerJoin {
       throw new Error("The code expired or belongs to another gateway. Check the address and request a new code.");
     }
     await this.deps.checkClient(endpoint);
-    controller.signal.throwIfAborted();
+    checkAttempt();
     this.clear();
     await this.deps.enroll(attempt.session, result.encodedInvite);
     return endpoint;

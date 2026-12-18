@@ -3464,6 +3464,11 @@ export class DesktopFederationRuntime {
     });
   }
 
+  /** Read only this profile’s pin and route, without projecting the peer directory. */
+  clientEnrollment(): FederationHealthStatus["clientEnrollment"] {
+    return this.readClientEnrollment(this.readRuntimeConfig().gatewayEndpoints[0]);
+  }
+
   private readClientEnrollment(
     configuredGatewayUrl: string,
   ): FederationHealthStatus["clientEnrollment"] {

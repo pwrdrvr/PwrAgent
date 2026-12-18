@@ -63,9 +63,9 @@ const computerJoin = new ConnectComputerJoin({
   access: getCloudflareAccessSignIn,
   checkClient: async (endpoint) => {
     requireSecureStorage();
-    const health = await getDesktopFederationRuntime().health();
+    const enrollment = getDesktopFederationRuntime().clientEnrollment();
     const cfg = getDesktopSettingsService().readFederationConfig();
-    if (health.clientEnrollment) throw new Error("This profile is already paired. Disconnect its gateway before pairing another.");
+    if (enrollment) throw new Error("This profile is already paired. Disconnect its gateway before pairing another.");
     if (cfg.cloudflareAccessServiceAuthEnabled || cfg.cloudflareMtlsEnabled
       || (cfg.cloudflareEndpoint && connectComputerEndpoint(cfg.cloudflareEndpoint) !== endpoint)) {
       throw new Error("This profile has a different Access configuration. Check Federation settings before pairing.");
@@ -80,7 +80,7 @@ const computerJoin = new ConnectComputerJoin({
     } catch (error) {
       // A restart failure after the pins were saved must leave the new
       // grant available to the runtime on its next connection.
-      const enrollment = (await getDesktopFederationRuntime().health()).clientEnrollment;
+      const enrollment = getDesktopFederationRuntime().clientEnrollment();
       if (enrollment?.gatewayInstanceId !== gatewayInstanceId || enrollment.gatewayUrl !== session.endpoint) {
         await saveCloudflareAccessSession(previous);
       }
@@ -171,6 +171,10 @@ function signInEndpoint(): string {
   return endpoint;
 }
 
+function emptyStatus(): CloudflareSetupStatus {
+  return { connected: false, connectorRunning: false, connectorInstalled: false, clients: [] };
+}
+
 // Status polling must never repeat the gateway's network checks.
 function connectStatus(): CloudflareSetupStatus {
   return { connect: getManagedConnect().status, connected: false, connectorRunning: false, connectorInstalled: false, clients: [] };
@@ -185,12 +189,12 @@ export function registerCloudflareSetupIpc(): void {
       if (!_event.sender || isFederationWindowWebContents(_event.sender)) throw new Error("Pair from a local window.");
       if (request.action === "cancel-computer") {
         computerJoin.cancel(_event.sender.id, request.attempt);
-        return connectStatus();
+        return emptyStatus();
       }
     }
     if (request.action === "status") return describe(undefined, { refreshConnector: request.refresh === true });
     if (request.action === "gateway-progress") {
-      return { connected: false, connectorRunning: false, connectorInstalled: false, clients: [], gatewayProgress };
+      return { ...emptyStatus(), gatewayProgress };
     }
     if (request.action === "cancel-authorization") {
       authorization?.abort();
@@ -379,7 +383,7 @@ export function registerCloudflareSetupIpc(): void {
         }
         case "authorize-computer":
           await computerJoin.authorize(_event.sender.id, request.attempt, request.address);
-          return connectStatus();
+          return emptyStatus();
         case "join-computer": {
           const endpoint = await computerJoin.join(_event.sender.id, request.attempt, request.code);
           await awaitCloudflareConnection(endpoint);
