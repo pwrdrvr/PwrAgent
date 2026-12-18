@@ -39,6 +39,11 @@ export class McpStdioFrameReader {
     return this.pendingBytes;
   }
 
+  /** A strict peer can disconnect before the oversized line ends. */
+  get skippingOversizedLine(): boolean {
+    return this.oversized !== undefined;
+  }
+
   /** Every line the chunk completes, in order. */
   push(chunk: Buffer): McpStdioFrame[] {
     const frames: McpStdioFrame[] = [];

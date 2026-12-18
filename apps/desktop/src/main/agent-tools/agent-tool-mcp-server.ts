@@ -16,6 +16,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import type {
   CallToolRequest,
@@ -29,7 +30,8 @@ import { FEDERATION_THREAD_PLACEMENT_TOOLS } from "@pwragent/shared/contracts/fe
 import { type AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { getMainLogger } from "../log.js";
 import { lazyModule } from "../lazy-module.js";
-import { loadedMcpTypes, mcpServer as mcpServerSdk, mcpServerStdio, mcpServerStreamableHttp, mcpTypes } from "../mcp-connections/mcp-sdk.js";
+import { loadedMcpTypes, mcpServer as mcpServerSdk, mcpServerStreamableHttp, mcpSharedStdio, mcpTypes } from "../mcp-connections/mcp-sdk.js";
+import { McpStdioFrameReader } from "../mcp-connections/mcp-stdio-frames.js";
 import { CodexAgentToolIpc, type CodexAgentToolStdioConfig, type OwnedCodexProcess } from "./codex-agent-tool-ipc.js";
 import type { ResolvedAgentToolCatalog } from "./agent-tool-catalog-registry.js";
 import { agentToolFailure } from "./agent-tool-definition.js";
@@ -892,17 +894,10 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       socket.destroy();
       return;
     }
-    const [{ StdioServerTransport }, types] = await Promise.all([mcpServerStdio.load(), mcpTypes.load()]);
-    const transport = new StdioServerTransport(socket, socket, { maxBufferSize: PWRAGENT_MCP_HTTP_MAX_REQUEST_BYTES });
+    const [{ deserializeMessage }, types] = await Promise.all([mcpSharedStdio.load(), mcpTypes.load()]);
     const disconnected = new AbortController();
     const responses = new Map<RequestId, ReturnType<typeof createResponseFlush>>();
     const inFlight = new Set<RequestId>();
-    socket.once("close", () => {
-      disconnected.abort();
-      for (const flush of responses.values()) flush.finish(new Error("Codex MCP connection closed."));
-      responses.clear();
-      void transport.close();
-    });
     const server = await this.createProtocolServer({
       metadata: "full",
       readContext: () => this.contextsByToken.get(token) ?? context,
@@ -922,36 +917,45 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       return;
     }
     socket.setTimeout(10_000, () => socket.destroy());
-    transport.onerror = () => socket.destroy();
-    transport.onclose = () => socket.destroy();
     let initializeId: RequestId | undefined;
     let initializeAnswered = false;
-    transport.send = async (message) => {
-      if (!isAuthorized() || socket.writableLength > 4 * PWRAGENT_MCP_HTTP_MAX_REQUEST_BYTES) {
-        socket.destroy();
-        throw new Error("Codex MCP connection is unavailable.");
-      }
-      let flush: ReturnType<typeof createResponseFlush> | undefined;
-      if ((types.isJSONRPCResultResponse(message) || types.isJSONRPCErrorResponse(message)) && message.id !== undefined) {
-        flush = responses.get(message.id);
-        responses.delete(message.id);
-        inFlight.delete(message.id);
-        if (message.id === initializeId) initializeAnswered = types.isJSONRPCResultResponse(message);
-      }
-      await new Promise<void>((resolve, reject) => {
-        socket.write(JSON.stringify(message) + "\n", (error) => {
-          flush?.finish(error ?? undefined);
-          if (error) reject(error);
-          else resolve();
+    const transport: Transport = {
+      async start() {},
+      async close() { socket.destroy(); },
+      async send(message) {
+        if (!isAuthorized() || socket.writableLength > 4 * PWRAGENT_MCP_HTTP_MAX_REQUEST_BYTES) {
+          socket.destroy();
+          throw new Error("Codex MCP connection is unavailable.");
+        }
+        let flush: ReturnType<typeof createResponseFlush> | undefined;
+        if ((types.isJSONRPCResultResponse(message) || types.isJSONRPCErrorResponse(message)) && message.id !== undefined) {
+          flush = responses.get(message.id);
+          responses.delete(message.id);
+          inFlight.delete(message.id);
+          if (message.id === initializeId) initializeAnswered = types.isJSONRPCResultResponse(message);
+        }
+        await new Promise<void>((resolve, reject) => {
+          socket.write(JSON.stringify(message) + "\n", (error) => {
+            flush?.finish(error ?? undefined);
+            if (error) reject(error);
+            else resolve();
+          });
         });
-      });
+      },
     };
-    // The SDK owns parsing and negotiation. Guard message admission at the
-    // socket boundary, including reads that are not tied to an active turn.
+    socket.once("close", () => {
+      disconnected.abort();
+      for (const flush of responses.values()) flush.finish(new Error("Codex MCP connection closed."));
+      responses.clear();
+      transport.onclose?.();
+    });
+    await server.connect(transport);
+    // Frame before SDK deserialization. A socket read may complete several
+    // requests, and rejoining a partial line on every read is quadratic.
+    // Reserve one byte of the existing wire limit for the newline.
+    const frames = new McpStdioFrameReader(PWRAGENT_MCP_HTTP_MAX_REQUEST_BYTES - 1);
     let initialized = false;
-    const connect = server.connect(transport);
-    const receive = transport.onmessage;
-    transport.onmessage = (message) => {
+    const receive = (message: ReturnType<typeof deserializeMessage>) => {
       if (!isAuthorized()) return void socket.destroy();
       if (!initialized) {
         if (initializeId === undefined && types.isJSONRPCRequest(message) && types.isInitializeRequest(message)) {
@@ -974,9 +978,21 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
           responses.delete(id);
         }
       }
-      receive?.(message);
+      transport.onmessage?.(message);
     };
-    await connect;
+    socket.on("data", (chunk: Buffer) => {
+      try {
+        for (const frame of frames.push(chunk)) {
+          if (frame.kind === "oversized") return void socket.destroy();
+          receive(deserializeMessage(frame.text));
+          if (socket.destroyed) return;
+        }
+        if (frames.skippingOversizedLine) socket.destroy();
+      } catch {
+        // Invalid wire input terminates just this session.
+        socket.destroy();
+      }
+    });
     socket.resume();
   }
 
