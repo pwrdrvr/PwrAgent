@@ -206,6 +206,28 @@ it("rejects an Access change while validation is in flight", async () => {
   expect(getManagedConnect().status.state).toBe("failed");
 });
 
+it("reuses decoded phone pins only for the current registration and active gateway", async () => {
+  await prepare();
+  const attach = vi.spyOn(gateway, "attachPhone");
+  const service = getManagedConnect();
+  await service.run({ action: "connect-gateway" });
+  const detached = attach.mock.calls[0][1].local!.pins;
+  const key = Buffer.alloc(32, 1).toString("base64url");
+  const retained = Buffer.alloc(32, 2).toString("base64url");
+  state.saved = { ...state.saved!, devices: [{ key, send: true }, { key: retained, send: false }] };
+  await service.run({ action: "restore" });
+  const pins = attach.mock.calls[1][1].local!.pins;
+  const initial = pins();
+  expect(initial.map(pin => pin.scopes)).toEqual([7n, 3n]);
+  // The digest cache keys by pin identity. Frame refreshes must reuse it.
+  expect(pins()[0]).toBe(initial[0]);
+  expect(detached()).toEqual([]);
+  await service.run({ action: "connect-revoke", key });
+  expect(pins().map(pin => pin.id)).toEqual(["device-" + retained]);
+  state.version++;
+  expect(pins()).toEqual([]);
+});
+
 it("cannot migrate a phone grant to a different Access boundary on restart", async () => {
   await prepare();
   await getManagedConnect().run({ action: "connect-gateway" });

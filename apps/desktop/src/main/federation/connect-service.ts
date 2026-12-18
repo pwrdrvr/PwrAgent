@@ -70,6 +70,7 @@ class ManagedConnect {
   private state: Status = { linked: false, state: "off" };
   private readonly pairing = new PhonePairing();
   private registration?: ConnectRegistration;
+  private pins: Pin[] = [];
   private publicKey?: string;
   private refresh?: () => void;
   private controller?: AbortController;
@@ -108,6 +109,15 @@ class ManagedConnect {
     this.held = true;
   };
 
+  private setRegistration(record?: ConnectRegistration) {
+    // Session refresh still checks every pin. Decode the keys once and
+    // preserve pin identity for the verifier's per-pin ID digest cache.
+    this.pins = (record?.devices ?? []).map(({ key, send }) => ({
+      id: "device-" + key, key: Buffer.from(key, "base64url"), scopes: send ? 7n : 3n,
+    }));
+    this.registration = record;
+  }
+
   private stop() {
     clearTimeout(this.retry);
     this.cancel();
@@ -117,7 +127,7 @@ class ManagedConnect {
     this.publicKey = undefined;
     if (this.held) getRuntimeLeaseManager().release("federation", "connect");
     this.held = false;
-    this.registration = undefined;
+    this.setRegistration(undefined);
   }
 
   async dispose() {
@@ -150,7 +160,7 @@ class ManagedConnect {
       } else if (devices.length === record.devices.length) return;
       const updated = { ...record, devices };
       await saveConnectRegistration(updated);
-      this.registration = updated;
+      this.setRegistration(updated);
       this.refresh?.();
       return;
     }
@@ -192,7 +202,7 @@ class ManagedConnect {
       }
       signal.throwIfAborted();
       if (!target.active()) throw new Error("Gateway changed");
-      this.registration = record;
+      this.setRegistration(record);
       this.start(record, target, signal);
       this.state = { linked: true, state: "online" };
       this.failures = 0;
@@ -226,14 +236,14 @@ class ManagedConnect {
     });
     const identity = Pwf3IdentityKeyStore.fromPem(record.host, record.privateKeyPem);
     this.publicKey = Buffer.from(identity.key).toString("base64url");
+    // A detached route must never consult the replacement gateway's grants.
+    const active = () => !signal.aborted && !!this.active?.();
     const attached = target.gateway.attachPhone(record.hostname, {
       identity, origin: "null", signal, handle: reads.handle, closed: reads.closed,
       local: {
-        pairing: () => !!this.active?.() && !!this.pairing.current,
-        observe: peer => { if (this.active?.()) this.pairing.observe(peer); },
-        pins: (): Pin[] => (this.active?.() ? this.registration?.devices ?? [] : []).map(({ key, send }) => ({
-          id: "device-" + key, key: Buffer.from(key, "base64url"), scopes: send ? 7n : 3n,
-        })),
+        pairing: () => active() && !!this.pairing.current,
+        observe: peer => { if (active()) this.pairing.observe(peer); },
+        pins: () => active() ? this.pins : [],
         subscribe: refresh => {
           this.refresh = refresh;
           return () => { this.refresh = undefined; };
