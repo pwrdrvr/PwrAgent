@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import type { Pin } from "@pwragent/federation/pwf3-crypto/index";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
-import { litePath } from "@pwragent/federation/pwf3-transport/connect-host";
+import { federationSocketPath } from "@pwragent/federation/pwf3-transport/connect-host";
 import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
 import { navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
@@ -49,7 +49,7 @@ async function protectedGateway(record: ConnectRegistration | undefined, signal:
   const endpoint = "https://" + hostname;
   // Check the exact phone route. A policy on the root alone is insufficient.
   const checks = await validateCloudflareBoundary({
-    endpoint: endpoint + litePath, gate: "oauth", probes: gateway.securityProbes, signal,
+    endpoint: endpoint + federationSocketPath, gate: "oauth", probes: gateway.securityProbes, signal,
     credentials: { accessClientId: setup.verifier.clientId, accessClientSecret: setup.verifier.clientSecret },
   });
   signal.throwIfAborted();

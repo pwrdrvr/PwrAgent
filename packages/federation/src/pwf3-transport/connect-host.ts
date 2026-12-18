@@ -53,7 +53,7 @@ export function allowedPins(devices: ConnectDevice[], now: number): Pin[] {
   }));
 }
 
-export const litePath = "/v3/fed/lite";
+export const federationSocketPath = "/v3/fed/ws";
 
 export type ConnectHostOptions = {
   origin: string;
@@ -77,7 +77,7 @@ type Access = {
 };
 
 // Only the isolated workerd fixture uses the dedicated loopback server.
-// The installed phone uses a separate, Access-protected route on the gateway.
+// The installed phone shares the gateway path with a separate Access-protected host.
 export function createConnectRoute(options: ConnectHostOptions, access?: Access) {
   const { signal, identity, origin, handle } = options;
   signal.throwIfAborted();
@@ -117,7 +117,7 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
     socket.setTimeout(7000, () => socket.destroy());
     socket.once("close", () => upgrading.delete(socket));
     socket.on("error", () => socket.destroy());
-    if (request.method !== "GET" || request.url !== (access ? litePath : "/v3/fed/ws") || request.headers["sec-websocket-protocol"] !== subprotocol
+    if (request.method !== "GET" || request.url !== federationSocketPath || request.headers["sec-websocket-protocol"] !== subprotocol
       || (request.headers.origin !== undefined && request.headers.origin !== origin
         && !(options.local && request.headers.origin === "file://")) || sessions.size >= 16) {
       socket.end("HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\n\r\n");

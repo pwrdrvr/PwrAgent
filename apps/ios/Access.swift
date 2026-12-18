@@ -368,8 +368,9 @@ final class Access {
       grant = signedIn
     }
     guard let grant, generation == version else { throw AccessError.cancelled }
-    var request = URLRequest(url: URL(string: "wss://" + host + "/v3/fed/lite")!)
+    var request = URLRequest(url: URL(string: "wss://" + host + "/v3/fed/ws")!)
     request.setValue("Bearer " + grant.access, forHTTPHeaderField: "Authorization")
+    request.setValue("1", forHTTPHeaderField: "X-PwrAgent-Device")
     request.setValue("pwragent-fed.v3", forHTTPHeaderField: "Sec-WebSocket-Protocol")
     let task = transport.webSocketTask(with: request)
     task.maximumMessageSize = 65559
