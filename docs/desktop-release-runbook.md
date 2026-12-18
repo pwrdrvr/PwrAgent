@@ -360,11 +360,13 @@ retained for the protected npm job; failure prevents desktop packaging.
     desktop assets/notes, then waits for the existing `npm-pwragent` review.
     A protected tag push can submit the retained tarball using npm
     OIDC/provenance on its first attempt or on a rerun if GitHub confirms that
-    every prior attempt skipped the submission job.
+    every prior attempt skipped the submission job. After a confirmed global
+    `latest` submission, the same protected job advances an older public `next`
+    with npm's separately enabled OIDC dist-tag permission.
 12. `Verify desktop and Outpost release completion` runs even when a dependency
     fails or skips. It requires successful desktop publication and a verified
-    npm receipt. The first post-submission read waits at least 30 minutes under
-    project policy. A pending receipt gives the earliest continuation time.
+    npm receipt. The first post-submission packument read waits at least 30
+    minutes under project policy. A pending receipt gives the earliest continuation time.
     Follow the [partial-failure recovery](headless-npm-release.md#partial-failures-and-retries)
     to resume verification on the original run with its tested bytes.
 

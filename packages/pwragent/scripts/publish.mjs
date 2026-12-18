@@ -5,7 +5,8 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { currentReleaseSource, requiresReadOnlyRecovery } from "./release-context.mjs";
-import { checkRegistry, observeNextChannelDrift, readPublicRegistrySnapshot, releaseMetadata } from "./release.mjs";
+import { checkRegistry, compareVersions, observeNextChannelDrift, readCurrentPublicTags, readPublicRegistrySnapshot,
+  releaseMetadata } from "./release.mjs";
 
 function validateArtifact(input) {
   const { pkg, desktopVersion, source, packed, bytes, manifest, expectedIntegrity, npmVersion } = input;
@@ -111,8 +112,34 @@ export async function verifyRelease(input, receipt, { readRegistry, previousVeri
   return { ...receipt, status: "verification-pending", publicationStatus: receipt.status, nextCheckAt };
 }
 
+export async function reconcileNextAfterPublish(input, receipt, { readTags, setNext,
+  wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
+  const { metadata, receipt: base } = validateArtifact(input);
+  validateReceipt(receipt, base);
+  if (receipt.distTag !== "latest" || !["accepted", "verified-existing"].includes(receipt.status)) return;
+  const { version } = metadata;
+  // The protected job holds the same concurrency group through submission and
+  // reconciliation. Wait for this publish to become visible on the tag endpoint.
+  for (let attempt = 0; attempt < 7; attempt++) {
+    const { latest, next } = await readTags();
+    if (latest === version) {
+      if (next === undefined || compareVersions(latest, next) <= 0) return;
+      await setNext(version);
+      const observed = await readTags();
+      assert.ok(observed.next && compareVersions(observed.next, version) >= 0,
+        "npm next change is not visible; rerun the failed job to check current tags before retrying");
+      console.log(`Public npm next has reached ${observed.next}`);
+      return;
+    }
+    if (compareVersions(latest, version) >= 0) return;
+    if (attempt < 6) await wait(10_000);
+  }
+  throw new Error(`npm latest has not reached ${version}; rerun the failed job to recheck current tags`);
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  assert.ok(process.argv.length === 2 || (process.argv.length === 3 && process.argv[2] === "--verify"), "Usage: publish.mjs [--verify]");
+  assert.ok(process.argv.length === 2 || (process.argv.length === 3 && ["--verify", "--reconcile-next"].includes(process.argv[2])),
+    "Usage: publish.mjs [--verify|--reconcile-next]");
   const source = currentReleaseSource();
   const root = path.resolve(".local/headless-package");
   const packed = JSON.parse(readFileSync(path.join(root, "pack.json"), "utf8"));
@@ -130,7 +157,17 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     bytes: readFileSync(tarball), expectedIntegrity: process.env.EXPECTED_INTEGRITY,
     npmVersion: execFileSync("npm", ["--version"], { encoding: "utf8", env }) };
   const attemptPath = ".local/outpost-publication-attempt.json";
-  if (process.argv.includes("--verify")) {
+  if (process.argv.includes("--reconcile-next")) {
+    const attempt = JSON.parse(readFileSync(attemptPath, "utf8"));
+    await reconcileNextAfterPublish(input, attempt, { readTags: readCurrentPublicTags, setNext: async (version) => {
+      try {
+        execFileSync("npm", ["dist-tag", "add", `pwragent@${version}`, "next", "--registry", "https://registry.npmjs.org",
+          "--prefer-online", "--fetch-retries=0"], { cwd: process.env.RUNNER_TEMP, env, stdio: ["ignore", "inherit", "inherit"] });
+      } catch (cause) {
+        throw new Error("npm did not confirm the next update. Check Allow npm dist-tag for release.yml/npm-pwragent and retry with current tags.", { cause });
+      }
+    } });
+  } else if (process.argv.includes("--verify")) {
     const attempt = JSON.parse(readFileSync(attemptPath, "utf8"));
     const verificationPath = ".local/outpost-release-receipt.json";
     const previous = existsSync(verificationPath) ? JSON.parse(readFileSync(verificationPath, "utf8")) : undefined;

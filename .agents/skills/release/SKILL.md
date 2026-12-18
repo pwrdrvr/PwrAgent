@@ -45,7 +45,8 @@ Read these files before changing release metadata:
 - Before tagging, have the operator verify the npm migration checklist:
   `npm-pwragent` required review/admin-bypass protection, exactly one `v*` tag
   deployment rule, protected desktop tags, npm trust for
-  `pwrdrvr/PwrAgent` / `release.yml` / `npm-pwragent` with direct publish allowed,
+  `pwrdrvr/PwrAgent` / `release.yml` / `npm-pwragent` with direct publish and
+  **Allow npm dist-tag** enabled,
   and repository variable `OUTPOST_NPM_RELEASE_READY=release.yml/npm-pwragent`.
   Do not change protections, trust, owners or credentials without explicit
   authorization. Missing setup blocks desktop packaging; public registry reads

@@ -1049,7 +1049,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "24"
+          node-version: "24.24.0" # Bundles npm 11.21.3 with OIDC dist-tag support.
           package-manager-cache: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -1094,6 +1094,13 @@ jobs:
         run: |
           echo '### Outpost npm submission (verification still required)' >> "$GITHUB_STEP_SUMMARY"
           cat .local/outpost-publication-attempt.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Advance public npm next after stable publication when behind latest
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          EXPECTED_INTEGRITY: ${{ needs.outpost-validate.outputs.integrity }}
+          NODE_AUTH_TOKEN: ""
+          NPM_TOKEN: ""
+        run: node packages/pwragent/scripts/publish.mjs --reconcile-next
 
   release-complete:
     name: Verify desktop and Outpost release completion

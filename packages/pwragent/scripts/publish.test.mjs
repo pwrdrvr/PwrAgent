@@ -3,9 +3,9 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { priorNpmSubmissionsSkipped } from "./check-npm-submission-history.mjs";
-import { publishRelease, verifyRelease } from "./publish.mjs";
+import { publishRelease, reconcileNextAfterPublish, verifyRelease } from "./publish.mjs";
 import { requiresReadOnlyRecovery } from "./release-context.mjs";
-import { registryCacheObservation, registryRetryDelay } from "./release.mjs";
+import { readCurrentPublicTags, registryCacheObservation, registryRetryDelay } from "./release.mjs";
 
 const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const source = { tag: "v1.3.7", commit: "a".repeat(40) };
@@ -102,6 +102,66 @@ test("an occupied version with different source or no provenance is never accept
 const minute = 60_000;
 const receipt = (status = "accepted") => ({ ...source, version: "1.3.7", distTag: "latest", integrity,
   status, attemptedAt: 0 });
+
+test("stable publication advances next by SemVer and a retry leaves it in place", async () => {
+  for (const [next, shouldWrite] of [["1.3.0-prerelease.6", true], ["1.3.7-rc.10", true],
+    ["1.3.7", false], ["1.3.7+other", false], ["1.3.8-alpha.1", false], [undefined, false]]) {
+    const tags = { latest: "1.3.7", next };
+    const writes = [];
+    const deps = { readTags: async () => ({ ...tags }), setNext: async (version) => {
+      writes.push(version);
+      tags.next = version;
+    } };
+    await reconcileNextAfterPublish(input(), receipt(), deps);
+    await reconcileNextAfterPublish(input(), receipt(), deps);
+    assert.deepEqual(writes, shouldWrite ? ["1.3.7"] : [], next);
+  }
+});
+
+test("the tag write waits for the published latest and never replays a saved target", async () => {
+  const snapshots = [{ latest: "1.3.6", next: "1.3.6" }, { latest: "1.3.7", next: "1.3.8-alpha.1" }];
+  let waits = 0;
+  await reconcileNextAfterPublish(input(), receipt(), { readTags: async () => snapshots.shift(),
+    wait: async () => { waits++; }, setNext: async () => assert.fail("newer next must survive") });
+  assert.equal(waits, 1);
+  await reconcileNextAfterPublish(input(), receipt(), { readTags: async () => ({ latest: "1.4.0", next: "1.3.6" }),
+    setNext: async () => assert.fail("superseded publication must not retag") });
+});
+
+test("channel writes require a tag response that bypassed the edge cache", async () => {
+  const tags = { latest: "1.3.7", next: "1.3.6" };
+  const response = (headers) => async (url, options) => {
+    assert.equal(url, "https://registry.npmjs.org/-/package/pwragent/dist-tags");
+    assert.equal(options.headers["cache-control"], "no-cache");
+    return new Response(JSON.stringify(tags), { headers });
+  };
+  assert.deepEqual(await readCurrentPublicTags(response({ "cf-cache-status": "DYNAMIC" })), tags);
+  for (const headers of [{}, { "cf-cache-status": "HIT" }, { "cf-cache-status": "DYNAMIC", age: "1" }]) {
+    await assert.rejects(reconcileNextAfterPublish(input(), receipt(), { readTags: () => readCurrentPublicTags(response(headers)),
+      setNext: async () => assert.fail("cache freshness is unconfirmed") }), /bypass the public edge cache/);
+  }
+});
+
+test("an ambiguous next write is retried by observing both tags again", async () => {
+  const tags = { latest: "1.3.7", next: "1.3.6" };
+  const readTags = async () => ({ ...tags });
+  await assert.rejects(reconcileNextAfterPublish(input(), receipt(), { readTags, setNext: async (version) => {
+    tags.next = version;
+    throw new Error("connection closed");
+  } }), /connection closed/);
+  await reconcileNextAfterPublish(input(), receipt(), { readTags,
+    setNext: async () => assert.fail("accepted write must not be sent again") });
+});
+
+test("maintenance and uncertain submissions cannot reconcile public next", async () => {
+  const branch = "releases/1.3";
+  const deps = { readTags: async () => assert.fail("must not read channels"), setNext: async () => assert.fail("must not retag") };
+  await reconcileNextAfterPublish(input(), receipt("publish-uncertain"), deps);
+  await reconcileNextAfterPublish(input(), { ...receipt("verification-required"), distTag: null }, deps);
+  await reconcileNextAfterPublish({ ...input(), source: { ...source, branch } },
+    { ...receipt(), branch, distTag: "release-1.3" }, deps);
+});
+
 function verifier(documents, startedAt = 0) {
   let time = startedAt;
   const waits = [];

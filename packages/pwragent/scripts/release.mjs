@@ -58,7 +58,7 @@ function compareSemVer(left, right) {
   return a.length - b.length;
 }
 
-function compareVersions(a, b) {
+export function compareVersions(a, b) {
   const left = parseSemVer(a);
   const right = parseSemVer(b);
   assert.ok(left && right, `Unsupported registry version ${left ? b : a}; review the release policy`);
@@ -153,6 +153,18 @@ export async function readPublicRegistrySnapshot(phase) {
   console.log(`npm registry cache observation ${JSON.stringify(observation)}`);
   assert.equal(response.status, 200, "npm ownership/version lookup failed; do not assume an absent package");
   return { document: await response.json(), retryAfterMs: observation.retryAfterMs };
+}
+
+export async function readCurrentPublicTags(fetchTags = fetch) {
+  const response = await fetchTags(`${registry}/-/package/pwragent/dist-tags`, {
+    headers: { "cache-control": "no-cache" }, signal: AbortSignal.timeout(10_000),
+  });
+  assert.equal(response.status, 200, "Cannot read current npm tags");
+  const cacheStatus = response.headers.get("cf-cache-status");
+  assert.ok((cacheStatus === "DYNAMIC" || cacheStatus === "BYPASS")
+    && Number(response.headers.get("age")) === 0 && !response.headers.has("warning"),
+  "npm tag read was not confirmed to bypass the public edge cache; retry without changing next");
+  return response.json();
 }
 
 export async function checkPublicRegistry(metadata, expected) {

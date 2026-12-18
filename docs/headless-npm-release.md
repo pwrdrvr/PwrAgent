@@ -40,12 +40,13 @@ before desktop builds/signing begin.
    does not protect the shared release tags.
 4. As npm owner, configure a trusted publisher for organization **`pwrdrvr`**,
    repository **`PwrAgent`**, workflow filename **`release.yml`**, environment
-   **`npm-pwragent`**, allowing direct **`npm publish`**. Stage-only permission
-   is insufficient. The old `publish-headless.yml` trust does not authorize the
+   **`npm-pwragent`**, allowing direct **`npm publish`** and **Allow npm dist-tag**
+   (`manageDistTags`). Direct publish submits the tested version, and the
+   separate tag permission lets that job advance a lagging public `next`.
+   The old `publish-headless.yml` trust does not authorize the
    new workflow. Follow npm's current UI for replacing/adding trust, verify near
    first use, and retire the obsolete publisher once the validation-only workflow
-   is merged. Keep this direct-publish setup free of a token fallback or
-   dist-tag management permission.
+   is merged. Keep this OIDC setup free of a token fallback.
    npm's [trusted publisher documentation](https://docs.npmjs.com/trusted-publishers/)
    defines identity fields and supported hosted runners. Public registry
    metadata cannot verify the owner's private trust configuration; configuration
@@ -108,18 +109,26 @@ Advance `next` to that version only when `latest` has strictly greater SemVer
 precedence. An equal-precedence `next` or a newer one, including a prerelease of
 a higher base version, needs no change. Maintenance tags are independent.
 
-The read-only release completion job reports `nextChannelDrift` in its verified
-receipt and job summary when its public registry snapshot shows both published
-versions and an older `next`. This finding records the observed tag values. A
-retry recomputes it from the new verification snapshot. The observation neither
-changes the release's verified channel nor authorizes a tag update.
+After submitting and retaining the attempt receipt, the protected `npm-pwragent`
+job checks the public dist-tags endpoint while it still holds the shared npm
+publication concurrency group. It requires a response that bypassed the public
+edge cache and waits briefly for `latest` to equal the version from the receipt.
+It advances `next` only from an older value, then independently reads the tags
+to confirm the result. A superseded publication, prerelease, per-train
+maintenance publication, or uncertain submission does not write `next`.
 
-The protected `npm-pwragent` identity is configured by the checklist for direct
-publish. npm's separate **Allow npm dist-tag** permission (`manageDistTags`)
-is disabled by default and covers all the package's tags. OIDC tag management
-requires a supporting npm CLI (11.21.0+ in npm 11 or 12.2.0+ in npm 12).
-See [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/#managing-dist-tags-with-trusted-publishing).
-The CLI's tag write has no documented compare-and-set for the observed values.
+npm's **Allow npm dist-tag** permission is disabled by default and covers all
+tags on the package. The protected job selects a Node 24 build that bundles
+npm with [OIDC dist-tag support](https://docs.npmjs.com/trusted-publishers/#managing-dist-tags-with-trusted-publishing).
+Because the CLI has no conditional tag write, send package publication and
+automated tag writes through the same queue. Coordinate any manual npm changes
+outside that queue with the release operator so they cannot race CI.
+
+If a tag write is unconfirmed or lacks permission, retry the failed job after
+addressing the cause. The original npm attempt is retained before the tag step.
+The retry checks current tags and never republishes on the strength of a tag
+failure. The independent completion job retains the `nextChannelDrift` field
+as an observation of the public packument and cannot write to npm.
 
 Live backfill requires separate npm maintainer authorization. Coordinate a
 window with all package publishers and tag writers, confirm current `latest`
@@ -128,8 +137,7 @@ from npm afterward. Defer the update if the reads disagree, may still reflect
 an in-flight publication, or another writer can race it. A retained receipt
 or old release version is insufficient evidence for the target. A backfill
 changes only `next` on an existing published version and keeps the existing
-tarball and provenance. Automation needs a separately authorized tag-writing
-capability and a way to prevent stale or concurrent writes from lowering `next`.
+tarball and provenance. A historical tag cannot acquire this workflow change.
 
 ## Execution and security boundaries
 
@@ -177,8 +185,10 @@ capability and a way to prevent stale or concurrent writes from lowering `next`.
 5. Submission and verification are separate jobs. Before invoking npm, the
    submission job writes `outpost-publication-attempt` with version, tag, source
    commit, tested integrity, channel and `publish-uncertain`. npm exit zero changes
-   that receipt to `accepted`; it makes **no immediate registry request**. npm
-   stdout/acceptance alone never completes the shared release.
+   that receipt to `accepted`. The separate tag step uses the public dist-tags
+   endpoint for a confirmed global `latest` submission. The packument check
+   stays in the read-only completion job. npm acceptance alone never completes
+   the shared release.
 6. After prerequisites, Outpost validation, desktop publication and submission
    or recovery succeed, **Verify desktop and Outpost release completion** reads
    public npm metadata without publish credentials. It uploads
@@ -239,13 +249,15 @@ not automatically unpublish/delete either service's artifacts.
   checks each prior attempt's job history before making its first submission.
   The usual `npm-pwragent` approval still applies.
 - When submission itself failed, a retry restores its attempt receipt from the
-  same run and continues with read-only recovery. A prior npm job that was not
+  same run and verifies uncertain submissions read-only. A prior npm job that was not
   skipped or an incomplete job history cannot authorize a publish, even if an
   attempt receipt is missing or expired. The verifier must
   find the exact tested version before completion can pass. This also covers an
   occupied version whose original response was lost. Original successful desktop
   jobs, tested tarball and independent integrity output are preserved. Any
-  applicable submission environment approval still applies.
+  applicable submission environment approval still applies. An accepted or
+  matching existing `latest` receipt can resume the protected `next` step
+  using current tags without re-submitting the package.
 - If a rerun cannot prove that every earlier submission job was skipped and
   read-only recovery cannot find the version, investigate the original run
   and plan a new paired version. A missing receipt or absent package snapshot
@@ -254,8 +266,9 @@ not automatically unpublish/delete either service's artifacts.
   source tag/commit metadata and npm's **SLSA provenance marker** match the tested
   release, with a valid channel at or ahead of it. This is an authenticated public
   registry comparison, not independent cryptographic verification of the Sigstore
-  bundle. That retry reports `verified-existing` and makes **no npm mutation**.
-  A later channel version is not rolled back.
+  bundle. That retry reports `verified-existing` without resubmitting the version.
+  The protected `next` step still requires the receipt's version to be current
+  `latest` and `next` to have lower precedence.
 - Different bytes/source, invalid owner/provenance or an unavailable registry
   fail verification. Missing provenance or a lagging channel stays pending and
   blocks completion; missing/expired tested package artifacts also block recovery.
