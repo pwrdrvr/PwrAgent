@@ -3,6 +3,7 @@ import { CloudflareSetupService, type CloudflareSetupState } from "../federation
 import { CloudflareAccessVerificationTargetCache } from "../federation/cloudflare-setup-storage";
 import { CloudflareApi } from "../federation/cloudflare-api";
 import { CloudflareOriginProbes } from "../federation/cloudflare-origin-probes";
+import * as boundary from "../federation/cloudflare-security-validation";
 
 type Gate = "service-token" | "oauth" | "mtls";
 
@@ -242,6 +243,48 @@ describe("gateway authorization", () => {
     await expect(h.service.provision(plan.hostname, 47830, "oauth", plan.emails, undefined, plan.teamDomain))
       .rejects.toThrow(/team domain changed/);
     expect(h.calls.every(call => call.method === "GET")).toBe(true);
+  });
+
+  it.each(["reconnect", "allowlist", "failed retry"])("keeps failed checks blocking phone pairing after %s", async action => {
+    const h = harness("oauth");
+    await h.connect();
+    await h.provision();
+    h.tamper();
+    await h.service.audit();
+    if (action === "reconnect") await h.connect();
+    if (action === "allowlist") await h.service.setEmails(["person@example.com"]);
+    if (action === "failed retry") {
+      h.fail("GET", /configurations$/, 503);
+      await expect(h.service.audit()).rejects.toThrow();
+    }
+    expect(() => h.service.requirePhonePairingAllowed()).toThrow(/checks failed/);
+    expect((await h.service.status()).checks?.some(check => !check.passed)).toBe(true);
+  });
+
+  it("requires a live recheck after listener verification throws, even after a passing policy audit", async () => {
+    const h = harness("oauth");
+    await h.connect();
+    await h.provision();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 120_001);
+    const validate = vi.spyOn(boundary, "validateCloudflareBoundary").mockResolvedValue([
+      { id: "https-auth", label: "HTTPS", passed: true, detail: "" },
+      { id: "https-anon", label: "Anonymous HTTPS", passed: true, detail: "" },
+      { id: "wss-auth", label: "WebSocket", passed: true, detail: "" },
+      { id: "wss-anon", label: "Anonymous WebSocket", passed: true, detail: "" },
+    ]);
+    try {
+      h.verifyListener.mockImplementationOnce(() => { throw new Error("listener unavailable"); });
+      await expect(h.service.validate()).rejects.toThrow("listener unavailable");
+      await h.service.audit();
+      expect(() => h.service.requirePhonePairingAllowed()).toThrow(/checks failed/);
+      expect((await h.service.status()).checks?.some(check => !check.passed)).toBe(true);
+      await h.service.validate();
+      expect((await h.service.status()).admissionVerified).toBe(true);
+      h.service.requirePhonePairingAllowed();
+    } finally {
+      validate.mockRestore();
+      clock.mockRestore();
+    }
   });
 
   it("blocks phone pairing when checks fail or Cloudflare Access is disabled", async () => {

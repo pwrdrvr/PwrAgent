@@ -185,7 +185,25 @@ export class CloudflareSetupService {
   private checks?: CloudflareSecurityCheck[];
   private checkedAt?: string;
   private verifiedChecks?: CloudflareSecurityCheck[];
+  private liveRecheckRequired = false;
   constructor(private readonly deps: CloudflareSetupDependencies) {}
+
+  // Changing the administration grant or editing a policy invalidates a pass.
+  // Neither proves that a previously observed failure has been repaired.
+  private invalidateChecks() {
+    this.verifiedChecks = undefined;
+    if (this.checks?.some(check => !check.passed)) return;
+    this.checks = undefined;
+    this.checkedAt = undefined;
+  }
+
+  private currentChecks() {
+    if (!this.liveRecheckRequired || this.checks?.some(check => !check.passed)) return this.checks;
+    return [...(this.checks ?? []), {
+      label: "Live endpoint validation", passed: false,
+      detail: "Check the gateway again to confirm HTTPS and WebSocket access before pairing.",
+    }];
+  }
 
   async status(): Promise<CloudflareSetupStatus> {
     if (this.api?.authorizationRejected) this.disconnect();
@@ -213,7 +231,7 @@ export class CloudflareSetupService {
       clients: state?.clients.map(({ id, label, expiresAt, revoked }) => ({ id, label, expiresAt, revoked })) ?? [],
       emails: state?.emails,
       resources: state ? cloudflareSetupResources(state) : undefined,
-      checks: this.checks,
+      checks: this.currentChecks(),
       admissionVerified: !!this.checks && this.verifiedChecks === this.checks,
       checkedAt: this.checkedAt,
     };
@@ -297,7 +315,8 @@ export class CloudflareSetupService {
   disconnect(): void {
     this.pending = undefined;
     this.accountName = undefined;
-    this.api = undefined; this.scope = undefined; this.checks = undefined; this.checkedAt = undefined; this.suggestedHostname = undefined;
+    this.api = undefined; this.scope = undefined; this.suggestedHostname = undefined;
+    this.invalidateChecks();
   }
   private apiClient(): CloudflareApi {
     if (!this.api) throw new Error("Connect a Cloudflare API token to audit or manage this tunnel.");
@@ -404,7 +423,7 @@ export class CloudflareSetupService {
 
   requirePhonePairingAllowed() {
     this.requireGatewayEnabled();
-    if (this.checks?.some(check => !check.passed)) throw new Error("Gateway checks failed. Check the gateway before pairing.");
+    if (this.currentChecks()?.some(check => !check.passed)) throw new Error("Gateway checks failed. Check the gateway before pairing.");
   }
 
   private async teamDomain(accountId: string) {
@@ -466,7 +485,7 @@ export class CloudflareSetupService {
     hostname = cloudflareHostname(hostname, this.scope.zoneName);
     this.deps.verifyListener(listenPort);
     if (!await this.deps.connectorInstalled()) throw new Error("Install cloudflared before creating the endpoint.");
-    this.checks = undefined;
+    this.invalidateChecks();
     let state = await this.deps.load();
     if (state && (state.accountId !== this.scope.accountId || state.zoneId !== this.scope.zoneId)) {
       throw new Error("The gateway account changed. Reconnect Cloudflare.");
@@ -630,7 +649,7 @@ export class CloudflareSetupService {
   async audit(requireDns = true): Promise<CloudflareSecurityCheck[]> {
     const state = await this.state();
     const api = this.apiClient();
-    this.checks = undefined;
+    this.invalidateChecks();
     const base = `/accounts/${state.accountId}`;
     // A service-token endpoint has no certificate authority, so requiring a
     // certificateId here would report every one of them as half-created.
@@ -713,6 +732,7 @@ export class CloudflareSetupService {
 
   async validate(): Promise<void> {
     if (pendingDnsCheck(await this.state())) throw new Error("Wait for DNS propagation before checking the gateway.");
+    this.liveRecheckRequired = true;
     const checks = await this.audit();
     if (checks.some((check) => !check.passed)) return;
     const state = await this.state();
@@ -753,7 +773,10 @@ export class CloudflareSetupService {
         checks.push({ id: "signin", label: "Sign-in discovery", passed: false, detail: error instanceof Error ? error.message : "Sign-in metadata could not be read." });
       }
     }
-    if (verified && checks.every(check => check.passed)) this.verifiedChecks = checks;
+    if (verified && checks.every(check => check.passed)) {
+      this.verifiedChecks = checks;
+      this.liveRecheckRequired = false;
+    }
     this.checkedAt = new Date().toISOString();
   }
 
@@ -783,7 +806,7 @@ export class CloudflareSetupService {
       try { await api.request(path, method, body); }
       catch (error) { if (!(error instanceof CloudflareApiError && error.status === 404)) throw error; }
     };
-    this.checks = undefined;
+    this.invalidateChecks();
     await this.deps.stopConnector();
     if (state.dnsId) {
       await gone(`/zones/${state.zoneId}/dns_records/${state.dnsId}`);
@@ -826,6 +849,9 @@ export class CloudflareSetupService {
     }
     await this.deps.unpublishUrl?.(`wss://${state.hostname}`);
     await this.deps.clear();
+    this.liveRecheckRequired = false;
+    this.checks = undefined;
+    this.checkedAt = undefined;
     this.suggestedHostname = await this.freeHostname().catch(() => undefined);
     return state.hostname;
   }
@@ -883,7 +909,7 @@ export class CloudflareSetupService {
     // service-token secret exists nowhere else once Cloudflare has returned it.
     await this.deps.save(state);
     await this.updatePolicy(state);
-    this.checks = undefined;
+    this.invalidateChecks();
     return client;
   }
 
@@ -909,7 +935,7 @@ export class CloudflareSetupService {
       client.clientSecret = undefined;
     }
     await this.deps.save(state);
-    this.checks = undefined;
+    this.invalidateChecks();
     // Access checks a credential only when a connection opens, so a session
     // that is already open outlives everything above. Revoking the peer the
     // file enrolled is what closes it.
@@ -943,7 +969,7 @@ export class CloudflareSetupService {
       cloudflareIdentityPolicy(allowed));
     state.emails = allowed;
     await this.deps.save(state);
-    this.checks = undefined;
+    this.invalidateChecks();
   }
 
   private async updatePolicy(state: CloudflareSetupState): Promise<void> {
