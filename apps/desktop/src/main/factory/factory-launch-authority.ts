@@ -1,0 +1,55 @@
+import type { FactoryConditionalMergeGate } from "@pwragent/shared/factory-autopilot";
+import type { FactoryProjectSetupSnapshot } from "@pwragent/shared/factory-workflow";
+import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { factoryLaunchSpend } from "./factory-launch-spend";
+
+type Ports = {
+  readSetup(projectKey: string): Promise<FactoryProjectSetupSnapshot>;
+  leaseHeld(): boolean;
+  primaryRepository(projectKey: string): Promise<string | undefined>;
+  store: Parameters<typeof factoryLaunchSpend>[0];
+};
+
+/** Obtain a new owner decision at each boundary. A pre-PR selection does
+ * not give a later review, model call, repair or merge any authority. */
+export function factoryLaunchAuthority(ports: Ports) {
+  async function readAutomation(projectKey: string, threadRef: string) {
+    if (!ports.leaseHeld() || !projectKey || !threadRef) return;
+    const current = await ports.readSetup(projectKey);
+    const { automation, assignment, plan, owner, ownership } = current;
+    if (!ports.leaseHeld() || !current.tracked || current.projectKey !== projectKey || !owner.instanceId
+      || !ownership.complete || automation.paused || automation.mode !== "live"
+      || current.localPolicy?.autopilotMode !== "semi_auto"
+      || !["semi_auto", "enforce"].includes(current.effectiveMode)
+      || !current.eligibleThreadRefs.includes(threadRef) || automation.excludedThreadRefs.includes(threadRef)
+      || !plan.digest || plan.holds.length || plan.digest !== assignment.attestedPlanDigest
+      || !Number.isFinite(automation.spendUsd) || automation.spendUsd < 0) return;
+    return { ...automation, planDigest: plan.digest };
+  }
+  const ledger = factoryLaunchSpend(ports.store, readAutomation);
+  return {
+    readAutomation,
+    reserveSpend: ledger.reserveSpend,
+    async readRiskAutomation(projectKey: string, threadRef: string) {
+      const automation = await readAutomation(projectKey, threadRef);
+      if (!automation) return;
+      return { ...automation, spendUsd: ledger.remaining(projectKey, automation.spendUsd) };
+    },
+    async readPublicationAuthority(gate: FactoryConditionalMergeGate): Promise<"observe" | "auto_low" | "blocked"> {
+      if (!gate.publication || !ports.leaseHeld() || !isAppServerBackendKind(gate.threadBackend)
+        || gate.threadInstanceId || gate.threadRef !== buildThreadUrl({ backend: gate.threadBackend, threadId: gate.threadId })) {
+        return "blocked";
+      }
+      try {
+        const repository = await ports.primaryRepository(gate.projectKey);
+        if (!repository || repository.toLowerCase() !== gate.repository.toLowerCase()) return "blocked";
+        const current = await readAutomation(gate.projectKey, gate.threadRef);
+        if (!current || !ports.leaseHeld()) return "blocked";
+        return current.mergeAuthority === "auto_low" ? "auto_low" : "observe";
+      } catch {
+        return "blocked";
+      }
+    },
+  };
+}
