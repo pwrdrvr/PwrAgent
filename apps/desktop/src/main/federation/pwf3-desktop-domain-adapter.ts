@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto";
+import { isAbsolute } from "node:path";
+import { DURABLE_TURN_REQUEST_RETENTION_MS } from "@pwragent/shared/contracts/durable-turn-requests";
 import { revision as wireRevision } from "@pwragent/federation/pwf3/cbor";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { projectWorkspaceGitSummary } from "@pwragent/owner-core/pwf3-domain-projections";
 import { CommandError, type CommandProgress, type CommandReceiptStore, type CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { FederationCapability, FederationLoadStatus } from "@pwragent/shared/contracts/federation";
+import { navigationWorkingStatePath } from "@pwragent/shared/navigation-query-events";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import type { AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
@@ -264,7 +267,7 @@ type Registry = Pick<DesktopBackendRegistry,
   | "setThreadMcpConnections" | "setThreadLock" | "renameThread" | "startThread" | "forkThread"
   | "setThreadJobMonitorCreation" | "setThreadTokenMiser" | "setThreadModelSettings" | "interruptTurn"
   | "runCodexEnvironmentAction" | "setCodexThreadEnvironment"
-  | "submitTurn" | "submitTurnIfIdle" | "steerTurn">;
+  | "onEvent" | "unsnoozeThreadAndAncestorsOnOperatorReply" | "submitTurn" | "submitTurnIfIdle" | "steerTurn">;
 
 type Request = DomainRead | Dispatch | Lookup;
 type Policy = {
@@ -374,16 +377,80 @@ function registryReads(registry: Registry): Partial<OwnerQueries> {
   };
 }
 
-function registryWrites(registry: Registry, options: DesktopDomainOptions): Partial<OwnerCommands> {
+// One owner-local subscription while work is outstanding. Install before
+// submission because even a terminal event can precede the admission ACK.
+function queueProgress(registry: Registry, update: DomainDispatcher["receipts"]["update"]) {
+  const pending = new Map<string, {
+    work: CommandWork;
+    thread: ThreadKey;
+    queuedCommand: boolean;
+    timer: NodeJS.Timeout;
+  }>();
+  let unsubscribe: (() => void) | undefined;
+  function forget(id: string) {
+    clearTimeout(pending.get(id)?.timer);
+    pending.delete(id);
+    if (!pending.size) {
+      unsubscribe?.();
+      unsubscribe = undefined;
+    }
+  }
+  return (work: CommandWork, thread: ThreadKey, queuedCommand: boolean) => {
+    unsubscribe ??= registry.onEvent(({ backend, federationTarget, notification }) => {
+      if (federationTarget || notification.method !== "thread/turnQueue/updated") return;
+      const { queueEntryId, threadId, status, turnId, terminalStatus } = notification.params;
+      if (typeof queueEntryId !== "string") return;
+      const item = pending.get(queueEntryId);
+      if (!item || backend !== item.thread.backend || threadId !== item.thread.threadId) return;
+      const result = item.queuedCommand ? { queueEntryId } : turnId ? { turnId } : undefined;
+      try {
+        if (status === "started" && turnId) {
+          update(item.work, { state: "dispatched", result });
+        } else if (status === "failed" || status === "cancelled" || status === "terminal") {
+          // An availability transition (idle, notLoaded) is not a provider outcome.
+          const outcome = status !== "terminal" ? status
+            : terminalStatus === "turn/cancelled" || terminalStatus === "cancelled" ? "cancelled"
+            : terminalStatus === "turn/completed" || terminalStatus === "completed" ? "completed"
+            : terminalStatus === "turn/failed" || terminalStatus === "failed" ? "failed" : undefined;
+          if (!outcome) return;
+          update(item.work, { state: "completed", outcome, result });
+          forget(queueEntryId);
+        }
+      } catch (error) {
+        if (!(error instanceof CommandError && error.code === E.ERR_RESOURCE_NOT_FOUND)) throw error;
+        forget(queueEntryId);
+      }
+    });
+    const timer = setTimeout(() => forget(work.workId), DURABLE_TURN_REQUEST_RETENTION_MS).unref();
+    pending.set(work.workId, { work, thread, queuedCommand, timer });
+    return () => forget(work.workId);
+  };
+}
+
+function registryWrites(registry: Registry, options: DesktopDomainOptions,
+  update: DomainDispatcher["receipts"]["update"]): Partial<OwnerCommands> {
+  const track = queueProgress(registry, update);
+  function source(context: OwnerContext) {
+    return resolveDurableFederationCallerOrigin({ callerScope: context.callerNamespace }) === "federated_operator"
+      ? "federation" : "automation";
+  }
   async function input(context: OwnerContext, target: ThreadKey, message: { input: string; resources?: ResourceRef[] }) {
     if (!message.resources?.length) return [{ type: "text" as const, text: message.input }];
     if (!options.input) deny(E.ERR_PROFILE_UNSUPPORTED);
     return options.input(context, target, message.input, message.resources);
   }
   return {
-    async threadCreate(_, { backend, projectKey, title, model }) {
+    async threadCreate(_, { backend, projectKey, title, model }, context) {
       if (!isAppServerBackendKind(backend)) return failed;
-      const created = await registry.startThread({ backend, directoryKey: projectKey, model, rejectExecutionModePromotion: true });
+      let cwd: string | undefined;
+      if (projectKey !== undefined) {
+        const observation = await options.inventory?.(context.authenticatedOrigin, new AbortController().signal);
+        const project = observation?.index.directories.find(dir => dir.key === projectKey);
+        if (!project?.path || !isAbsolute(project.path) || project.localAvailability === "unconfigured"
+          || project.kind === "unlinked") return failed;
+        cwd = project.path;
+      }
+      const created = await registry.startThread({ backend, cwd, directoryKey: projectKey, model, rejectExecutionModePromotion: true });
       const result = { backend: created.backend, threadId: created.threadId };
       if (title !== undefined) await registry.renameThread({ ...result, name: title });
       return { ...completed, result };
@@ -440,18 +507,35 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions): Part
     async turnStart(thread, message, context, work) {
       const target = local(thread);
       const items = await input(context, target, message);
-      const result = message.queuePolicy === "reject"
-        ? await registry.submitTurnIfIdle({ ...target, input: items, origin: "manual" })
-        : await registry.submitTurn({ ...target, input: items, origin: "manual", queueEntryId: work.workId }, "federation");
-      if (result.status === "busy") return failed;
+      const turnInputSource = source(context);
+      const origin: "manual" | "automation" = turnInputSource === "federation" ? "manual" : "automation";
+      const stop = track(work, target, false);
+      if (message.queuePolicy === "reject") {
+        // The idle path forwards the queue entry directly, unlike submitTurn
+        // which translates queueEntryId and takes the source separately.
+        const entry = { ...target, input: items, origin, id: work.workId, turnInputSource };
+        const result = await registry.submitTurnIfIdle(entry);
+        if (result.status === "busy") {
+          stop();
+          return failed;
+        }
+        if (turnInputSource === "federation") {
+          await registry.unsnoozeThreadAndAncestorsOnOperatorReply(target.backend, target.threadId);
+        }
+        return { state: "dispatched", result: { turnId: result.turnId } };
+      }
+      const result = await registry.submitTurn({ ...target, input: items, origin, queueEntryId: work.workId }, turnInputSource);
       return result.status === "queued" ? { state: "accepted" }
         : { state: "dispatched", result: { turnId: result.turnId } };
     },
     async turnQueue(thread, message, context, work) {
       const target = local(thread);
+      const items = await input(context, target, message);
+      const turnInputSource = source(context);
+      track(work, target, true);
       const result = await registry.submitTurn({
-        ...target, input: await input(context, target, message), origin: "manual", queueEntryId: work.workId,
-      }, "federation");
+        ...target, input: items, origin: turnInputSource === "federation" ? "manual" : "automation", queueEntryId: work.workId,
+      }, turnInputSource);
       return { state: result.status === "queued" ? "accepted" : "dispatched", result: { queueEntryId: result.entry.id } };
     },
     async turnSteer(thread, message, context, work) {
@@ -494,7 +578,26 @@ function bindGit(options: DesktopDomainOptions, reads: Partial<OwnerQueries>) {
   reads.gitWorkingState = async (selector, context) => {
     const { row, index } = await lookup(selector.thread, context);
     const directories = new Map(index.directories.map(item => [item.path, item]));
-    return page(row.linkedDirectories.map(link => summary(directories.get(link.path) ?? deny())), selector);
+    const activePath = navigationWorkingStatePath(row);
+    return page(row.linkedDirectories.map(link => {
+      const parent = directories.get(link.path) ?? deny();
+      if (link.kind !== "worktree") return summary(parent);
+      const path = link.worktreePath ?? deny();
+      const workspace = directories.get(path);
+      // Only the active checkout owns the thread-level probe. Never copy
+      // branch or divergence from the repository root into a worktree.
+      const active = path === activePath;
+      const state = active ? row.gitWorkingState : undefined;
+      const gitStatus = {
+        ...workspace?.gitStatus,
+        originRepository: workspace?.gitStatus?.originRepository ?? parent.gitStatus?.originRepository,
+        currentBranch: (active ? row.observedGitBranch : undefined) ?? link.gitBranch
+          ?? workspace?.gitStatus?.currentBranch ?? (active ? row.gitBranch : undefined),
+        ahead: state?.baseAheadCommitCount ?? workspace?.gitStatus?.ahead ?? state?.unpushedCommits,
+        behind: state?.baseBehindCommitCount ?? workspace?.gitStatus?.behind,
+      };
+      return summary({ ...parent, path, gitStatus });
+    }), selector);
   };
   reads.gitPullRequests = async (selector, context) => {
     const { row } = await lookup(selector.thread, context);
@@ -629,7 +732,8 @@ function bindNavigation(nav: NonNullable<DesktopDomainOptions["navigation"]>, wr
 
 export function createDesktopDomainAdapter(options: DesktopDomainOptions): DomainDispatcher {
   const reads: Partial<OwnerQueries> = options.registry ? registryReads(options.registry) : {};
-  const writes: Partial<OwnerCommands> = options.registry ? registryWrites(options.registry, options) : {};
+  const writes: Partial<OwnerCommands> = options.registry ? registryWrites(options.registry, options,
+    (work, progress) => dispatcher.receipts.update(work, progress)) : {};
   const { admin, recents } = options;
   if (admin) {
     reads.adminApplications = async selector => {
@@ -723,5 +827,6 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
     }
   }
 
-  return new DesktopDispatcher(options.owner, options.store, handlers, actions);
+  const dispatcher: DomainDispatcher = new DesktopDispatcher(options.owner, options.store, handlers, actions);
+  return dispatcher;
 }

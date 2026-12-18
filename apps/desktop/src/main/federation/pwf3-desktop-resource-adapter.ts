@@ -3,13 +3,15 @@ import { realpath } from "node:fs/promises";
 import path from "node:path";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
+import { parseTranscriptImageUrl } from "@pwragent/shared/transcript-image-sources";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { ResourceRef, ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { threadInboxRoot, THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
 import { MAX_TURN_INPUT_ATTACHMENT_BYTES as maxBytes, sanitizeTurnAttachmentName } from "../app-server/turn-input-attachment-files";
 import { checkHostFilePathSafety, readSafeRegularFileBounded, resolveCanonicalPwragentRoots } from "../host-path-safety";
-import { readTranscriptImageProtocolRequest } from "../transcript-images";
+import { readTranscriptImageProtocolRequest, toTranscriptImageProtocolUrl } from "../transcript-images";
 import type { ResourceHost, ResourceRpc } from "./pwf3-resource-rpc";
 
 type Resources = NonNullable<ResourceHost["resources"]>;
@@ -27,6 +29,50 @@ function fail(code: E = E.ERR_SCOPE_DENIED): never {
   throw Object.assign(new Error("Desktop resource unavailable"), { code });
 }
 
+export function replayImages(entry: AppServerThreadEntry) {
+  return entry.type === "message" ? entry.parts?.filter(part => part.type === "image") ?? []
+    : entry.type === "activity" ? entry.details.flatMap(detail => detail.images ?? []) : [];
+}
+
+// History carries a stable selector, never a local URL or an open transport
+// lease. Prepare a fresh, viewer-authorized transfer when the image is used.
+function mediaSelector(turnId: string, itemId: string, index: number) {
+  return createHash("sha256").update(JSON.stringify([turnId, itemId, index])).digest("hex");
+}
+
+async function readImage(url: string, additionalAllowedRoots: string[]) {
+  const parsed = parseTranscriptImageUrl(url);
+  const local = parsed.kind === "file" ? toTranscriptImageProtocolUrl(url)
+    : parsed.kind === "local-file" ? url : fail(E.ERR_RESOURCE_NOT_FOUND);
+  const image = await readTranscriptImageProtocolRequest(local, { additionalAllowedRoots });
+  return { name: "image", mediaType: image.mimeType, bytes: Buffer.from(image.dataBase64, "base64") };
+}
+
+export function desktopHistoryMedia(owner: string, options: Pick<Access, "registry" | "canRead">) {
+  const canRead = (viewer: string, thread: ThreadKey) => options.canRead(viewer, thread, "transcriptMedia");
+  return {
+    canRead,
+    capture(viewer: string, thread: ThreadKey) {
+      // Resolve the owner roots lazily once per authorized capture, even for
+      // long tool transcripts with multiple screenshots per activity.
+      let roots: Promise<string[]> | undefined;
+      return async (turnId: string, itemId: string, index: number, url: string): Promise<ResourceRef | undefined> => {
+        if (!canRead(viewer, thread) || !isAppServerBackendKind(thread.backend)) return;
+        roots ??= options.registry.getThreadTranscriptImageRoots({ backend: thread.backend, threadId: thread.threadId });
+        const allowed = await roots;
+        if (!canRead(viewer, thread)) return;
+        const image = await readImage(url, allowed).catch(() => undefined);
+        if (!image || !canRead(viewer, thread)) return;
+        return {
+          owner, transferId: mediaSelector(turnId, itemId, index), purpose: "transcriptMedia",
+          digest: hash(image.bytes), length: BigInt(image.bytes.length), name: image.name,
+          mediaType: image.mediaType, lifetime: BigInt(Date.now() + 600000),
+        };
+      };
+    },
+  };
+}
+
 export function createDesktopResourceAdapter(options: Access): Resources {
   const { registry } = options;
   return {
@@ -41,15 +87,19 @@ export function createDesktopResourceAdapter(options: Access): Resources {
       if (purpose === "transcriptMedia") {
         if (!("turnId" in selector)) fail();
         const turn = await registry.readThreadTurnReplay({ ...key, turnId: selector.turnId });
-        const entry = turn?.entries.find(item => item.id === selector.itemId && item.turn?.id === selector.turnId);
-        const images = entry?.type === "message" ? entry.parts?.filter(part => part.type === "image")
-          : entry?.type === "activity" ? entry.details.flatMap(detail => detail.images ?? []) : undefined;
-        if (images?.length !== 1) fail(E.ERR_RESOURCE_NOT_FOUND);
-        const additionalAllowedRoots = await registry.getThreadTranscriptImageRoots(key);
-        check();
-        const image = await readTranscriptImageProtocolRequest(images[0]!.url, { additionalAllowedRoots });
-        check();
-        return { name: "image", mediaType: image.mimeType, bytes: Buffer.from(image.dataBase64, "base64") };
+        for (const entry of turn?.entries ?? []) {
+          if (entry.turn?.id !== selector.turnId) continue;
+          const images = replayImages(entry);
+          const match = images.length === 1 && entry.id === selector.itemId ? images[0]
+            : images.find((_, index) => mediaSelector(selector.turnId, entry.id, index) === selector.itemId);
+          if (!match) continue;
+          const roots = await registry.getThreadTranscriptImageRoots(key);
+          check();
+          const image = await readImage(match.url, roots);
+          check();
+          return image;
+        }
+        fail(E.ERR_RESOURCE_NOT_FOUND);
       }
       if (!("path" in selector) || !path.isAbsolute(selector.path)) fail();
       const thread = await registry.resolveThread(key);
@@ -112,6 +162,15 @@ export function desktopTransfers(client: Client, owner: string) {
     upload,
     threadFile(thread: ThreadKey, name: string, bytes: Uint8Array, signal?: AbortSignal) {
       return upload({ purpose: "threadFile", target: { kind: "thread", thread }, name, mediaType: THREAD_FILE_MIME }, bytes, signal);
+    },
+    async transcriptMedia(thread: ThreadKey, turnId: string, reference: ResourceRef, signal?: AbortSignal) {
+      if (reference.owner !== owner || reference.purpose !== "transcriptMedia") fail();
+      const result = await this.download({
+        purpose: "transcriptMedia", target: { kind: "thread", thread }, selector: { turnId, itemId: reference.transferId },
+      }, signal);
+      if (result.ref.length !== reference.length || result.ref.mediaType !== reference.mediaType
+        || !Buffer.from(result.ref.digest).equals(reference.digest)) fail(E.ERR_CONFLICT);
+      return result;
     },
     async download(request: Omit<Download, "direction">, signal?: AbortSignal) {
       signal?.throwIfAborted();

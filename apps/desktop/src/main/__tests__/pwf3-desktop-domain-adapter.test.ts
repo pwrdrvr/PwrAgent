@@ -129,7 +129,10 @@ it("forwards only a verified prompt with the reserved queue identity", async () 
   const prompt = { type: "text" as const, text: "Verified" };
   const input = vi.fn(async () => [prompt]);
   const submitTurn = vi.fn(async ({ queueEntryId }) => ({ status: "queued", entry: { id: queueEntryId } }));
-  const owner = profile()({ input, registry: { submitTurn } as unknown as NonNullable<DesktopDomainOptions["registry"]> });
+  let listener!: Parameters<Registry["onEvent"]>[0];
+  const owner = profile()({ input, registry: {
+    submitTurn, onEvent(fn: typeof listener) { listener = fn; return vi.fn(); },
+  } as unknown as Registry });
   const request: Dispatch = {
     ...lookup, tag: "turn.queue", createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32),
     typedInput: { input: "Review", resources: [{
@@ -147,4 +150,130 @@ it("forwards only a verified prompt with the reserved queue identity", async () 
     input: [prompt], queueEntryId: receipt.queueEntryId, ...target,
   }), "federation");
   expect(input).toHaveBeenCalledOnce();
+  await listener({ backend: "codex", notification: { method: "thread/turnQueue/updated", params: {
+    threadId: target.threadId, origin: "manual", queueEntryId: receipt.queueEntryId!, status: "started", turnId: "t",
+  } } });
+  expect(await owner.dispatch(request, context)).toMatchObject({ state: "dispatched", result: receipt.result });
+  expect(submitTurn).toHaveBeenCalledOnce();
+});
+
+type Registry = NonNullable<DesktopDomainOptions["registry"]>;
+const inventory: DesktopDomainOptions["inventory"] = async () => ({
+  snapshot: { epoch: 1n, seq: 1n },
+  index: {
+    directories: [{ key: "p", path: "/repo", label: "Repo", kind: "directory", threadKeys: [], needsAttentionCount: 0,
+      gitStatus: { currentBranch: "main", ahead: 40, behind: 30 } }],
+    threads: [{
+      source: "codex", id: target.threadId, observedGitBranch: "feature",
+      gitWorkingState: { baseAheadCommitCount: 2, baseBehindCommitCount: 3 },
+      linkedDirectories: [{ path: "/repo", worktreePath: "/work", kind: "worktree" }],
+    } as unknown as import("@pwragent/shared/contracts/navigation").NavigationThreadSummary],
+  },
+});
+
+it("creates only in the requested viewer-visible checkout and never falls back to scratch", async () => {
+  const startThread = vi.fn().mockResolvedValue(target);
+  const owner = profile()({ inventory, registry: { startThread } as unknown as Registry });
+  for (const projectKey of ["p", "missing"]) {
+    const request: Dispatch = {
+      ...lookup, tag: "thread.create", requestId: projectKey, target: { owner: lookup.owner },
+      typedInput: { backend: "codex", projectKey }, payloadHash: new Uint8Array(32), createdAtMs: BigInt(Date.now()),
+    };
+    request.payloadHash = await commandHash(request, encodeCbor);
+    expect(await owner.dispatch(request, context)).toMatchObject({ outcome: projectKey === "p" ? "completed" : "failed" });
+  }
+  expect(startThread).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ directoryKey: "p", cwd: "/repo" }));
+});
+
+it("uses the thread's observed worktree instead of the parent checkout", async () => {
+  const owner = profile()({ inventory });
+  const result = await owner.read({ tag: "git.workingState", selector: { thread: target } }, context, new AbortController().signal);
+  expect(result).toMatchObject({ items: [{ path: "/work", headBranch: "feature", ahead: 2, behind: 3 }] });
+});
+
+async function start(queuePolicy: "reject" | "queue"): Promise<Dispatch> {
+  const request: Dispatch = {
+    ...lookup, tag: "turn.start", typedInput: { input: "hello", queuePolicy },
+    payloadHash: new Uint8Array(32), createdAtMs: BigInt(Date.now()),
+  };
+  request.payloadHash = await commandHash(request, encodeCbor);
+  return request;
+}
+
+it.each(["busy", "started"])("attributes immediate operator input and wakes only on acceptance (%s)", async status => {
+  const submitTurnIfIdle = vi.fn().mockResolvedValue({ status, turnId: "t" });
+  const wake = vi.fn();
+  const owner = profile()({ registry: {
+    submitTurnIfIdle, unsnoozeThreadAndAncestorsOnOperatorReply: wake, onEvent: () => vi.fn(),
+  } as unknown as Registry });
+  const request = await start("reject");
+  const receipt = await owner.dispatch(request, context);
+  expect(receipt.state).toBe(status === "busy" ? "completed" : "dispatched");
+  expect(submitTurnIfIdle).toHaveBeenCalledWith(expect.objectContaining({ turnInputSource: "federation", id: receipt.queueEntryId }));
+  if (status === "busy") expect(wake).not.toHaveBeenCalled();
+  else expect(wake).toHaveBeenCalledExactlyOnceWith("codex", target.threadId);
+});
+
+it.each(["terminal", "failed", "cancelled"] as const)("persists queue progress through %s and reopen", async status => {
+  const open = profile();
+  let listener!: Parameters<Registry["onEvent"]>[0];
+  const stop = vi.fn();
+  const submitTurn = vi.fn(async ({ queueEntryId }) => ({ status: "queued", entry: { id: queueEntryId } }));
+  const registry = { submitTurn, onEvent(fn: typeof listener) { listener = fn; return stop; } } as unknown as Registry;
+  const owner = open({ registry });
+  const request = await start("queue");
+  const admission = await owner.dispatch(request, context);
+  expect(admission.state).toBe("accepted");
+  const emit = (event: typeof status | "started", threadId = target.threadId) => listener({
+    backend: "codex", notification: { method: "thread/turnQueue/updated", params: {
+      threadId, origin: "manual", queueEntryId: admission.queueEntryId!, status: event, turnId: "turn",
+      terminalStatus: "turn/completed",
+    } },
+  });
+  const measured = await measureSqliteWrites(async () => {
+    await emit("started", "foreign");
+    expect((await owner.dispatch(request, context)).state).toBe("accepted");
+    if (status === "terminal") {
+      await emit("started");
+      await emit("started");
+      expect(await owner.dispatch(request, context)).toMatchObject({ state: "dispatched", result: { turnId: "turn" } });
+    }
+    await emit(status);
+    await emit(status);
+  });
+  expect(measured.writes.commits).toBe(status === "terminal" ? 2 : 1);
+  expect(stop).toHaveBeenCalledOnce();
+  expect(await open({ registry }).dispatch(request, context)).toMatchObject({
+    state: "completed", outcome: status === "terminal" ? "completed" : status,
+  });
+  expect(submitTurn).toHaveBeenCalledOnce();
+});
+
+it("keeps factory starts out of operator reply handling", async () => {
+  const submitTurnIfIdle = vi.fn().mockResolvedValue({ status: "started", turnId: "t" });
+  const wake = vi.fn();
+  const owner = profile()({ registry: {
+    submitTurnIfIdle, unsnoozeThreadAndAncestorsOnOperatorReply: wake, onEvent: () => vi.fn(),
+  } as unknown as Registry });
+  const request = await start("reject");
+  request.callerScope = "factory";
+  request.payloadHash = await commandHash(request, encodeCbor);
+  expect(await owner.dispatch(request, { ...context, callerNamespace: "factory" })).toMatchObject({ state: "dispatched" });
+  expect(submitTurnIfIdle).toHaveBeenCalledWith(expect.objectContaining({ turnInputSource: "automation", origin: "automation" }));
+  expect(wake).not.toHaveBeenCalled();
+});
+
+it("keeps terminal delivery ahead of a late admission acknowledgement", async () => {
+  let listener!: Parameters<Registry["onEvent"]>[0];
+  const registry = {
+    onEvent(fn: typeof listener) { listener = fn; return vi.fn(); },
+    async submitTurn({ queueEntryId }: { queueEntryId: string }) {
+      await listener({ backend: "codex", notification: { method: "thread/turnQueue/updated", params: {
+        threadId: target.threadId, origin: "manual", queueEntryId, status: "terminal", terminalStatus: "turn/cancelled",
+      } } });
+      return { status: "queued", entry: { id: queueEntryId } };
+    },
+  } as unknown as Registry;
+  const owner = profile()({ registry });
+  expect(await owner.dispatch(await start("queue"), context)).toMatchObject({ state: "completed", outcome: "cancelled" });
 });

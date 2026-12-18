@@ -1,3 +1,4 @@
+import { pathToFileURL } from "node:url";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,7 +7,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import { Pwf3CoreFeature, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { bindApplication } from "../federation/pwf3-application";
-import { createDesktopResourceAdapter, desktopThreadFileInput, desktopTransfers } from "../federation/pwf3-desktop-resource-adapter";
+import { createDesktopResourceAdapter, desktopHistoryMedia, desktopThreadFileInput, desktopTransfers } from "../federation/pwf3-desktop-resource-adapter";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
 
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest();
@@ -114,4 +115,30 @@ it("aborts instead of committing corrupted bytes", async () => {
     .rejects.toMatchObject({ code: E.ERR_CONFLICT });
   expect(commit).not.toHaveBeenCalled();
   expect(abort).toHaveBeenCalledOnce();
+});
+
+it("reads replay file URLs through bounded transcript validation", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pwf3-image-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "test image.png");
+  const bytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64");
+  writeFileSync(file, bytes);
+  const image = { type: "image", url: pathToFileURL(file).href };
+  const entry = { type: "activity", id: "item", turn: { id: "turn" }, details: [{ images: [image] }] };
+  const registry = {
+    resolveThread: vi.fn(), readThreadTurnReplay: vi.fn().mockResolvedValue({ entries: [entry] }),
+    getThreadTranscriptImageRoots: vi.fn().mockResolvedValue([root]),
+  };
+  const resources = createDesktopResourceAdapter({ inbox: root, canRead: () => true, registry });
+  const request = { direction: "download", purpose: "transcriptMedia", target, selector: { itemId: "item", turnId: "turn" } } as const;
+  expect(await resources.download!(request, "viewer")).toMatchObject({ bytes, mediaType: "image/png" });
+  const media = desktopHistoryMedia("owner", { registry, canRead: () => true }).capture("viewer", target.thread);
+  entry.details[0]!.images.unshift({ type: "image", url: "https://example.com/image.png" });
+  const ref = await media("turn", "item", 1, image.url);
+  expect(ref).toMatchObject({ mediaType: "image/png", digest: hash(bytes), length: BigInt(bytes.length) });
+  expect(await resources.download!({ ...request, selector: { turnId: "turn", itemId: ref!.transferId } }, "viewer"))
+    .toMatchObject({ bytes, mediaType: "image/png" });
+  entry.details[0]!.images.shift();
+  image.url = "https://example.com/image.png";
+  await expect(resources.download!(request, "viewer")).rejects.toThrow();
 });

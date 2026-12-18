@@ -5,10 +5,12 @@ import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { ReplayCursor, ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
-import { historySegments, type HistorySegment } from "../app-server/pwf3-history-projection";
+import { historySegments, type HistorySegment, type HistorySnapshot } from "../app-server/pwf3-history-projection";
+import { replayImages, type desktopHistoryMedia } from "./pwf3-desktop-resource-adapter";
 import type { NativeHost } from "./pwf3-native-application";
 
 interface Options {
+  media?: ReturnType<typeof desktopHistoryMedia>;
   registry: Pick<DesktopBackendRegistry, "readThread">;
   // The owner journal must advance on every transcript change, including
   // resets. Capture both sides of asynchronous provider pagination.
@@ -61,14 +63,36 @@ async function* projectMembers(projectKey: string, signal: AbortSignal) {
 }
 
 export function createDesktopHistoryAdapter(options: Options): NonNullable<NativeHost["historySearch"]> {
+  // Bound retained indexes across all viewer sessions. Search scans many
+  // threads, so it must not evict a reader's active history continuation.
+  const cache = new Map<string, { view: HistorySnapshot; bytes: number; expires: number }>();
+  const budget = 32 * 1024 * 1024;
+  let retained = 0;
+  function remove(key: string) {
+    retained -= cache.get(key)?.bytes ?? 0;
+    cache.delete(key);
+  }
   return viewer => {
     if (!viewer) return;
-    async function observe(thread: ThreadKey, signal: AbortSignal, projectKey?: string) {
+    async function observe(thread: ThreadKey, signal: AbortSignal, history: boolean, projectKey?: string) {
       signal.throwIfAborted();
       const { backend, threadId } = thread;
       const visible = () => options.visible(viewer, thread, projectKey);
       if (!isAppServerBackendKind(backend) || !visible()) return;
       const snapshot = { ...options.cursor(thread) };
+      const media = history && options.media?.canRead(viewer, thread) ? options.media : undefined;
+      const key = JSON.stringify([viewer, backend, threadId, !!media]);
+      const cached = history && cache.get(key);
+      if (cached) {
+        remove(key);
+        const previous = cached.view.snapshot;
+        if (previous.epoch === snapshot.epoch && previous.seq === snapshot.seq && cached.expires > Date.now()) {
+          cache.set(key, cached);
+          retained += cached.bytes;
+          return cached.view;
+        }
+      }
+      let expires = Date.now() + 300000;
       const pages: AppServerThreadEntry[][] = [];
       const seen = new Set<string>();
       let before: string | undefined;
@@ -89,39 +113,67 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
         seen.add(before);
       } while (before);
 
+      const resolve = media?.capture(viewer, thread);
       const grouped = new Map<string, HistorySegment[]>();
       for (const page of pages.reverse()) {
         for (const entry of page) {
           const id = entry.turn?.id ?? entry.id;
           let items = grouped.get(id);
           if (!items) grouped.set(id, items = []);
-          items.push(segment(entry));
+          const primary = segment(entry);
+          items.push(primary);
           if (entry.type === "activity") {
             for (const detail of entry.details) {
               items.push({ role: "tool", origin: detail.kind, itemId: detail.id,
                 offset: 0, content: detail.markdown ?? detail.label });
             }
           }
+          if (media && resolve && entry.turn) {
+            const offset = typeof primary.content === "string" ? Buffer.byteLength(primary.content) : 0;
+            for (const [index, image] of replayImages(entry).entries()) {
+              signal.throwIfAborted();
+              if (!visible() || !media.canRead(viewer, thread)) return;
+              const ref = await pending(resolve(id, entry.id, index, image.url), signal);
+              if (!ref) continue;
+              expires = Math.min(expires, Number(ref.lifetime));
+              items.push({ ...primary, offset: offset + index + 1, content: ref });
+            }
+          }
         }
       }
+      signal.throwIfAborted();
+      if (!visible() || (media && !media.canRead(viewer, thread))) return;
+      const current = options.cursor(thread);
+      if (current.epoch !== snapshot.epoch || current.seq !== snapshot.seq) conflict();
       const positions = new Map<string, number>();
       const digest = createHash("sha256");
+      let bytes = 0;
       const turns = Array.from(grouped, ([turnId, items], index) => {
         positions.set(turnId, index);
         const turn = { turnId, items: historySegments(items) };
-        digest.update(JSON.stringify(turn));
+        const encoded = JSON.stringify(turn, (key, value) =>
+          key === "lifetime" ? undefined : typeof value === "bigint" ? String(value) : value);
+        digest.update(encoded);
+        bytes += 128 + 2 * encoded.length;
         return turn;
       });
       const snapshotId = digest.digest("hex");
-      return {
+      const view: HistorySnapshot = {
         snapshot, snapshotId, length: turns.length,
         indexOf: (turnId: string) => positions.get(turnId) ?? -1,
         at: (index: number) => turns[index]!,
       };
+      if (history && bytes <= budget) {
+        remove(key);
+        while (retained + bytes > budget || cache.size >= 16) remove(cache.keys().next().value!);
+        cache.set(key, { view, bytes, expires });
+        retained += bytes;
+      }
+      return view;
     }
 
     return {
-      capture: (thread, signal) => observe(thread, signal),
+      capture: (thread, signal) => observe(thread, signal, true),
       async *index({ scope, query, limit }, signal) {
         signal.throwIfAborted();
         const project = scope.kind === "project" ? scope.projectKey : undefined;
@@ -129,7 +181,7 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
           : options.projectThreads?.(viewer, scope.projectKey, signal) ?? projectMembers(scope.projectKey, signal);
         const needle = query.toLowerCase();
         for await (const thread of candidates) {
-          const view = await observe(thread, signal, project);
+          const view = await observe(thread, signal, false, project);
           if (!view) continue;
           for (let i = view.length - 1; i >= 0; i--) {
             const { turnId, items } = view.at(i);
