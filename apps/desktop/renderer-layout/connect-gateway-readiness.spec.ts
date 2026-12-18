@@ -3,7 +3,7 @@ import { runAxeAudit } from "./axe-audit";
 
 // Settings → Federation on the real Settings screen (settings-nav-fixture.tsx,
 // `?pane=federation&cloudflare=…`): an older sign-in gateway that runs with no
-// account API token loaded. PwrAgent Connect and Cloudflare Access both say
+// account API token loaded. PwrAgent Connect and its Cloudflare Access setup both say
 // what still works and how to refresh iPhone pairing; nothing overflows and
 // axe is clean in both themes. `PWRAGENT_SCREENSHOT_CAPTURE=1` keeps a capture
 // of each card in the test output directory for review.
@@ -27,20 +27,26 @@ async function overflowing(page: Page, selector: string) {
 }
 
 for (const theme of ["dark", "light"] as const) {
-  test(`an older sign-in gateway explains iPhone pairing in both cards (${theme})`, async ({ page }, testInfo) => {
+  test(`an older sign-in gateway explains iPhone pairing in the Connect card (${theme})`, async ({ page }, testInfo) => {
     await openPane(page, `theme=${theme}&cloudflare=older`);
     const connect = page.getByRole("region", { name: "PwrAgent Connect" });
     await expect(connect.getByText(/missing the Access application audience and Access team domain/)).toBeVisible();
-    await expect(connect.getByRole("list", { name: "Refresh iPhone sign-in values" }).getByRole("listitem")).toHaveCount(3);
-    await expect(connect.getByRole("button", { name: "Open Cloudflare Access" })).toBeVisible();
+    const refresh = connect.getByRole("list", { name: "Refresh iPhone sign-in values" });
+    await expect(refresh.getByRole("listitem")).toHaveCount(3);
+    // Cloudflare Access setup lives inside the PwrAgent Connect card, so the
+    // steps point at its numbered steps instead of jumping to another section.
+    await expect(refresh.getByRole("listitem").first()).toHaveText("Connect the Cloudflare account in step 2.");
+    await expect(connect.getByRole("button", { name: "Open Cloudflare Access" })).toHaveCount(0);
     await expect(connect.getByRole("button", { name: "Set up Cloudflare Access" })).toHaveCount(0);
-    await expect(connect.getByText(/computers join with setup files/)).toBeVisible();
-    const cloudflare = page.getByRole("region", { name: "Cloudflare Access" });
-    await expect(cloudflare.getByText("Gateway connected")).toBeVisible();
-    const phone = cloudflare.getByLabel("iPhone pairing");
+    const readiness = connect.getByRole("status").filter({ hasText: /tunnel and computer federation keep working/ });
+    await expect(readiness).toBeVisible();
+    await expect(connect.getByText("Gateway connected", { exact: true })).toBeVisible();
+    const phone = connect.getByLabel("iPhone pairing");
     await expect(phone).toContainText("The tunnel and computer federation keep working without them.");
     await expect(phone.getByRole("listitem")).toHaveCount(3);
-    await expect(cloudflare.getByText("Needed · iPhone pairing")).toBeVisible();
+    // The numbered setup steps sit in the collapsed Advanced group.
+    await connect.getByText("Advanced · authorization, connector, policies and removal").click();
+    await expect(connect.getByText("Needed · iPhone pairing")).toBeVisible();
     // Computer pairing codes stay in their own card.
     await expect(page.getByRole("region", { name: "Pairing", exact: true }).getByText(/iPhone/)).toHaveCount(0);
     for (const width of WIDTHS) {
@@ -53,11 +59,14 @@ for (const theme of ["dark", "light"] as const) {
     expect(violations.map((violation) => ({
       id: violation.id, targets: violation.nodes.map((node) => node.target.join(" ")),
     }))).toEqual([]);
-    // The explanations name saved fields, never credentials.
-    for (const text of [await connect.innerText(), await phone.innerText()]) expect(text).not.toMatch(/secret|cf-access|token id/i);
+    // The explanations name saved fields, never credentials. (The card's setup
+    // form describes service tokens, so check the explanations themselves.)
+    for (const explanation of [readiness, refresh, phone]) {
+      expect(await explanation.innerText()).not.toMatch(/secret|cf-access|token id/i);
+    }
     if (process.env.PWRAGENT_SCREENSHOT_CAPTURE === "1") {
       await connect.screenshot({ path: testInfo.outputPath(`connect-older-${theme}.png`) });
-      await cloudflare.locator(".cloudflare-setup__state").first().screenshot({ path: testInfo.outputPath(`cloudflare-older-${theme}.png`) });
+      await connect.locator(".cloudflare-setup__state").first().screenshot({ path: testInfo.outputPath(`cloudflare-older-${theme}.png`) });
     }
   });
 }
