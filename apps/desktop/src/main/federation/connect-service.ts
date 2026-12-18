@@ -9,6 +9,7 @@ import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { getRuntimeLeaseManager } from "../runtime-lease-manager";
 import { validateCloudflareBoundary } from "./cloudflare-security-validation";
+import { pendingDnsCheck } from "./cloudflare-dns";
 import { getCloudflareAccessSignIn } from "./cloudflare-access-sign-in";
 import {
   getCloudflareSetupStorageVersion, loadCloudflareSetup, loadConnectRegistration, requireSecureStorage,
@@ -36,6 +37,7 @@ async function protectedGateway(record: ConnectRegistration | undefined, signal:
     throw new SetupFailure("Set up a gateway with browser sign-in under Cloudflare Access on this computer first.");
   }
   const { hostname, applicationId, applicationAud: audience, teamDomain: team, listenPort } = setup;
+  if (pendingDnsCheck(setup)) throw new SetupFailure("Wait for DNS propagation before pairing an iPhone.");
   if (record && (record.hostname !== hostname || record.gateway?.applicationId !== applicationId
     || record.gateway.audience !== audience || record.gateway.team !== team)) {
     throw new SetupFailure("The Access application changed. Unlink your phones and pair again.");

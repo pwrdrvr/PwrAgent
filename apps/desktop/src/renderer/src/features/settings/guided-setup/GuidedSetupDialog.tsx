@@ -68,7 +68,7 @@ export function GuidedSetupDialog(props: {
         desktopApi={props.desktopApi}
         initialPrefill={request.prefill}
         onClose={props.onClose}
-        onOpenConnectionSection={() => props.onFocusFederationSection?.("connection")}
+        onFocusFederationSection={props.onFocusFederationSection}
       />
     );
   }

@@ -67,6 +67,14 @@ describe("the Settings search index", () => {
     }
   });
 
+  it("routes setup-only Cloudflare terms to the Connect card", () => {
+    const connect = SETTINGS_SEARCH_INDEX.filter(entry => entry.section === "federation" && entry.sectionSlug === "connect");
+    for (const term of ["Choose your Cloudflare domain", "Gateway hostname"]) {
+      expect(connect.some(entry => entry.label === term)).toBe(false);
+      expect(connect.find(entry => entry.kind === "section")?.keywords).toContain(term);
+    }
+  });
+
   it("leaves out settings that only a dialog or the environment editor shows", () => {
     const labels = SETTINGS_SEARCH_INDEX.map((entry) => entry.label);
     // The connection edit dialog and the GitHub setup form.

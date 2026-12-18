@@ -36,7 +36,8 @@ export type InvariantViolation = {
     | "control-outside-bounds"
     | "text-overlap"
     | "text-clipped"
-    | "primary-action-viewport";
+    | "primary-action-viewport"
+    | "text-control-clearance";
   surface: string;
   target: string;
   detail: string;
@@ -1460,4 +1461,78 @@ export function checkPrimaryActionInViewport(
     });
   }
   return violations;
+}
+
+/**
+ * Text keeps clear of the controls beside it.
+ *
+ * A painted text run and a control that share a row (or a column) must be at
+ * least `minGap` apart along the other axis, so a status line never sits
+ * flush under a button and a caption never butts against a field. Text inside
+ * a control is the control's own label and is skipped; so are controls nested
+ * in another matched control, which the outer box stands for. Pairs that share
+ * neither a row nor a column are diagonal and cannot crowd each other.
+ */
+export function checkTextControlClearance(
+  root: Element,
+  options: { surface: string; minGap: number; controlSelector: string; tolerancePx?: number; ignoreSelector?: string },
+): { violations: InvariantViolation[]; checkedPairs: number } {
+  const tolerance = options.tolerancePx ?? 0.5;
+  const controls = [...root.querySelectorAll(options.controlSelector)].filter((control) => {
+    if (!isElementVisible(control)) return false;
+    if (control.parentElement?.closest(options.controlSelector)) return false;
+    const rect = control.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  });
+  const runs = paintedTextRuns(root, options.ignoreSelector).filter((run) => !run.owner.closest(options.controlSelector));
+  const violations: InvariantViolation[] = [];
+  const reported = new Set<string>();
+  let checkedPairs = 0;
+  // A control scrolled partly out of a clipping lane only crowds what is
+  // painted of it; its full box can reach under a sticky header it never meets.
+  const boxes = controls.map((control) => ({ control, rect: clippedRect(control) }))
+    .filter(({ rect }) => rect.width > 0 && rect.height > 0);
+  for (const run of runs) {
+    for (const { control, rect: c } of boxes) {
+      const t = run.rect;
+      const sharesColumn = Math.min(t.right, c.right) - Math.max(t.left, c.left) > 1;
+      const sharesRow = Math.min(t.bottom, c.bottom) - Math.max(t.top, c.top) > 1;
+      let gap: number;
+      if (sharesColumn && !sharesRow) gap = Math.max(t.top - c.bottom, c.top - t.bottom);
+      else if (sharesRow && !sharesColumn) gap = Math.max(t.left - c.right, c.left - t.right);
+      else if (sharesRow && sharesColumn) gap = -1;
+      else continue;
+      checkedPairs += 1;
+      if (gap >= options.minGap - tolerance) continue;
+      const key = `${describeRun(run)}|${describeUnit(control)}`;
+      if (reported.has(key)) continue;
+      reported.add(key);
+      violations.push({
+        invariant: "text-control-clearance",
+        surface: options.surface,
+        target: `${describeRun(run)} ↔ ${describeUnit(control)}`,
+        detail: gap < 0
+          ? "Text is drawn over a control"
+          : `Text sits ${gap.toFixed(1)}px from a control; expected at least ${options.minGap}px`,
+        measured: { gap: Number(gap.toFixed(1)), minGap: options.minGap, ...prefixRect("text", t), ...prefixRect("control", c) },
+      });
+    }
+  }
+  return { violations, checkedPairs };
+}
+
+/** An element's box cut to every ancestor that clips its overflow. */
+function clippedRect(element: Element): DOMRect {
+  const rect = element.getBoundingClientRect();
+  let { left, top, right, bottom } = rect;
+  for (let node = element.parentElement; node; node = node.parentElement) {
+    const style = getComputedStyle(node);
+    if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+    const clip = node.getBoundingClientRect();
+    left = Math.max(left, clip.left);
+    top = Math.max(top, clip.top);
+    right = Math.min(right, clip.right);
+    bottom = Math.min(bottom, clip.bottom);
+  }
+  return new DOMRect(left, top, Math.max(0, right - left), Math.max(0, bottom - top));
 }

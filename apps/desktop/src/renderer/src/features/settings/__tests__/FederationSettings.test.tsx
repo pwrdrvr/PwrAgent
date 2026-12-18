@@ -1459,6 +1459,28 @@ describe("FederationSettings", () => {
     await waitFor(() => expect(onClearSecret).toHaveBeenCalledTimes(4));
   });
 
+  it("offers client sign-in after saving an Access edge policy without reopening Settings", async () => {
+    let saved = false;
+    const endpoint = "wss://gateway.example.test";
+    const api: Partial<DesktopApi> = {
+      configureFederationCloudflare: async () => ({
+        connected: false, connectorInstalled: true, connectorRunning: false, clients: [],
+        signIn: saved ? { state: "signed-out", endpoint } : undefined,
+      }),
+    };
+    render(<FederationSettings desktopApi={api} snapshot={settingsSnapshot()} saving={false}
+      onClearSecret={vi.fn(async () => true)} onReplaceSecret={vi.fn(async () => true)}
+      onSettingsChanged={async () => {}} onWriteConfig={async patch => {
+        saved = patch.federation?.cloudflareAccessOAuthEnabled === true && patch.federation.cloudflareEndpoint === endpoint;
+        return true;
+      }} />);
+    fireEvent.change(screen.getByLabelText("Cloudflare endpoint"), { target: { value: endpoint } });
+    fireEvent.click(screen.getByRole("switch", { name: "Access sign-in" }));
+    expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Save edge policy" }));
+    expect(await screen.findByRole("button", { name: "Sign in" })).toBeEnabled();
+  });
+
   it("stores Cloudflare client credentials before enabling edge policy", async () => {
     const onReplaceSecret = vi.fn(async () => true);
     const onWriteConfig = vi.fn(async () => true);

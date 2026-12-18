@@ -18,6 +18,7 @@ import type { DesktopSettingsState } from "../useDesktopSettings";
 import {
   autoSelectJoinCandidate,
   buildJoinRailSteps,
+  describeFailedEndpoints,
   joinStepIndex,
   mapJoinClaimError,
   type FederationPairJoinStep,
@@ -53,11 +54,11 @@ export function FederationPairJoinFlow(props: {
   desktopApi?: DesktopApi;
   initialPrefill?: FederationPairingDeepLinkPayload;
   onClose: () => void;
-  onOpenConnectionSection?: () => void;
+  onFocusFederationSection?: (section: "connect" | "connection") => void;
   fallbackConnectWaitMs?: number;
   fallbackConnectPollMs?: number;
 }) {
-  const { settings, desktopApi, initialPrefill, onClose, onOpenConnectionSection } = props;
+  const { settings, desktopApi, initialPrefill, onClose, onFocusFederationSection } = props;
   const currentMode = settings.snapshot?.federation.mode.value ?? "disabled";
   const initialPrefillHost = initialPrefill?.host.trim() ?? "";
   const initialPrefillCode = initialPrefill?.code
@@ -99,7 +100,7 @@ export function FederationPairJoinFlow(props: {
     endpoint?: string;
     endpointStatuses?: FederationEndpointStatus[];
     helloReachedHost: boolean;
-    viaFullInvite?: boolean;
+    fullInvite?: "pending" | "enrolled";
   }>();
 
   const activeClaimIdRef = useRef<string | undefined>(undefined);
@@ -308,12 +309,17 @@ export function FederationPairJoinFlow(props: {
       let resolvedGatewayLabel = res.gatewayInstanceId;
       let resolvedPermissionRole: FederationPeerRole | undefined;
       let activeEndpoint: string | undefined;
+      let enrolled = false;
       let lastEndpointStatuses: FederationEndpointStatus[] | undefined;
 
       while (activeClaimIdRef.current === claimId) {
         const healthRes = await desktopApi.readFederationHealth?.({}).catch(() => undefined);
         const health = healthRes?.health;
-        if (health) {
+        // Import pins a gateway locally. Only redemption enrolls this client.
+        // A previous gateway may still be active while the runtime switches.
+        const enrollment = health?.clientEnrollment;
+        if (health && enrollment?.gatewayInstanceId === res.gatewayInstanceId) {
+          enrolled = enrollment.pendingInvite === false;
           lastEndpointStatuses = health.gatewayEndpoints;
           const gatewayPeer = health.peers.find(
             (peer) => peer.id === res.gatewayInstanceId,
@@ -329,7 +335,7 @@ export function FederationPairJoinFlow(props: {
           const active = health.gatewayEndpoints?.find(
             (entry) => entry.state === "active",
           );
-          if (active) {
+          if (enrolled && active && gatewayPeer?.status === "connected") {
             activeEndpoint = active.url;
             break;
           }
@@ -348,7 +354,7 @@ export function FederationPairJoinFlow(props: {
         endpoint: activeEndpoint ?? res.gatewayUrl,
         endpointStatuses: lastEndpointStatuses,
         helloReachedHost: false,
-        viaFullInvite: true,
+        fullInvite: enrolled ? "enrolled" : "pending",
       });
       setStep(activeEndpoint ? "connected" : "paired-not-connected");
     } catch (err) {
@@ -500,10 +506,11 @@ export function FederationPairJoinFlow(props: {
       buildJoinRailSteps({
         step,
         hostLabel,
+        viaFullInvite: usingFallbackInvite,
         formattedCode:
           normalizedCode.kind === "code" ? normalizedCode.formatted : codeValue,
       }),
-    [step, hostLabel, normalizedCode, codeValue],
+    [step, hostLabel, normalizedCode, codeValue, usingFallbackInvite],
   );
 
   let footerHint: string;
@@ -519,6 +526,9 @@ export function FederationPairJoinFlow(props: {
     footerHint = `This computer becomes a client of ${hostLabel}.`;
   }
 
+  const failed = describeFailedEndpoints(connectedResult?.endpointStatuses);
+  const accessRefused = connectedResult?.fullInvite === "pending" && failed.some(row =>
+    row.url.startsWith("wss://") && /\b401\b/.test(row.detail));
   let footer: React.ReactNode;
   if (step === "input") {
     footer = (
@@ -592,10 +602,10 @@ export function FederationPairJoinFlow(props: {
           className="guided-setup__btn guided-setup__btn--ghost"
           onClick={() => {
             onClose();
-            onOpenConnectionSection?.();
+            onFocusFederationSection?.(accessRefused ? "connect" : "connection");
           }}
         >
-          Open Connection
+          {accessRefused ? "Open PwrAgent Connect" : "Open Connection"}
         </button>
         <button
           ref={doneBtnRef}
@@ -612,6 +622,7 @@ export function FederationPairJoinFlow(props: {
   return (
     <GuidedSetupFrame
       title="Connect to another computer"
+      stableHeight
       crumb="Federation — Enter a pairing code"
       steps={railSteps}
       currentIndex={joinStepIndex(step)}
@@ -688,7 +699,8 @@ export function FederationPairJoinFlow(props: {
 
       {step === "connecting" ? (
         <JoinConnectingStep
-          hostLabel={hostLabel}
+          hostLabel={usingFallbackInvite ? foundHostDisplay ?? "gateway" : hostLabel}
+          viaFullInvite={usingFallbackInvite}
           stage={connectingStage}
           foundHostDisplay={foundHostDisplay}
         />
@@ -706,9 +718,10 @@ export function FederationPairJoinFlow(props: {
         <JoinPairedNotConnectedStep
           gatewayLabel={connectedResult.gatewayLabel}
           foundHostDisplay={foundHostDisplay}
-          endpointStatuses={connectedResult.endpointStatuses}
+          failed={failed}
+          accessRefused={accessRefused}
           helloReachedHost={connectedResult.helloReachedHost}
-          viaFullInvite={connectedResult.viaFullInvite}
+          fullInvite={connectedResult.fullInvite}
         />
       ) : null}
     </GuidedSetupFrame>

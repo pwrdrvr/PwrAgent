@@ -10,7 +10,9 @@ describe("unresolved Cloudflare host names", () => {
     expect(isUnresolvedHost("ENOTFOUND")).toBe(false);
   });
 
-  it("names the host and the negative-cache wait", () => {
-    expect(unresolvedHostMessage("federation.example.com")).toMatch(/^federation\.example\.com does not resolve on this computer yet\..*30 minutes/);
+  it("names the host without treating a zone's negative TTL as a deadline for the local resolver", () => {
+    const detail = unresolvedHostMessage("federation.example.com");
+    expect(detail).toMatch(/^federation\.example\.com does not resolve on this computer yet\..*cache/);
+    expect(detail).not.toMatch(/up to \d+ minutes/);
   });
 });

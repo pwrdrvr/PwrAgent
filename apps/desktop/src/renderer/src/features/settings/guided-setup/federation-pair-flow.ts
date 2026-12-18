@@ -442,7 +442,11 @@ export function buildJoinRailSteps(params: {
   step: FederationPairJoinStep;
   hostLabel?: string;
   formattedCode?: string;
+  viaFullInvite?: boolean;
 }): GuidedRailStep[] {
+  if (params.viaFullInvite) {
+    return [{ label: "Full invite" }, { label: params.step === "connected" ? "Connected" : "Connection" }];
+  }
   const step1Label =
     params.step !== "input" && params.hostLabel && params.formattedCode
       ? `${params.hostLabel} · ${params.formattedCode}`

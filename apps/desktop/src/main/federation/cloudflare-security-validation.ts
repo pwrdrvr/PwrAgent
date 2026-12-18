@@ -83,7 +83,7 @@ export async function requestCloudflareProbe(input: CloudflareProbeRequest): Pro
     request.on("error", (error) => {
       clearTimeout(deadline);
       if (isUnresolvedHost(error)) {
-        reject(new Error(`${unresolvedHostMessage(url.hostname)} This is not a security pass.`));
+        reject(new Error(`${unresolvedHostMessage(url.hostname)} This is not a security pass.`, { cause: error }));
         return;
       }
       const code = (error as { code?: unknown }).code;
@@ -113,8 +113,6 @@ export function refusedAtEdge(response: CloudflareProbeResponse, gate: Cloudflar
   catch { return false; }
 }
 
-type BoundaryCheck = CloudflareSecurityCheck & { transient?: boolean };
-
 // A connector that has not come online yet can return e.g. 502 or 530.
 // An observed probe or a response with an origin proof is never a startup miss.
 function unavailable(response: CloudflareProbeResponse, observed: boolean) {
@@ -130,14 +128,14 @@ export async function validateCloudflareBoundary(options: {
   gate?: CloudflareGate;
   request?: typeof requestCloudflareProbe;
   signal?: AbortSignal;
-}): Promise<BoundaryCheck[]> {
+}): Promise<CloudflareSecurityCheck[]> {
   const request = async (input: CloudflareProbeRequest) => {
     options.signal?.throwIfAborted();
     const response = await (options.request ?? requestCloudflareProbe)({ ...input, device: options.device, signal: options.signal });
     options.signal?.throwIfAborted();
     return response;
   };
-  const checks: BoundaryCheck[] = [];
+  const checks: CloudflareSecurityCheck[] = [];
   // Name the credential the endpoint actually uses. A result reading "without
   // certificate" on a service-token endpoint would describe a test that never ran.
   const noun = "certificate" in options.credentials ? "certificate" : "service token";
@@ -155,13 +153,13 @@ export async function validateCloudflareBoundary(options: {
       const controlPassed = accepted.status === 204 && accepted.proof === positive.proof && positive.observed()
         && (!options.device || !upgrade || positive.deviceUpgrade());
       const transient = unavailable(accepted, positive.observed());
-      checks.push({ label: `${label} with ${noun}`, passed: controlPassed,
+      checks.push({ id: upgrade ? "wss-auth" : "https-auth", label: `${label} with ${noun}`, passed: controlPassed,
         ...(transient && { transient: true }),
         detail: controlPassed ? "Reached this gateway; private response proof matched." : "Could not prove that the credentialed request reached this gateway." });
       const rejected = await request({ endpoint: options.endpoint, id: negative.id, upgrade });
       const blocked = refusedAtEdge(rejected, options.gate) && !negative.observed();
       const passed = controlPassed && blocked;
-      checks.push({ label: `${label} without ${missing}`, passed,
+      checks.push({ id: upgrade ? "wss-anon" : "https-anon", label: `${label} without ${missing}`, passed,
         ...((unavailable(rejected, negative.observed()) || (transient && blocked)) && { transient: true }),
         detail: negative.observed()
           ? `FAILED: the request without a ${missing} reached the gateway.`
