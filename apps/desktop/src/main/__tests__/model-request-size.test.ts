@@ -419,7 +419,9 @@ function expectChatHistory(body: RequestBody, previous: ChatReply[]) {
     expect(call?.function).toMatchObject({ name: reply.name });
     expect(JSON.parse(String(object(call?.function).arguments))).toEqual(reply.args);
     expect(messages).toContainEqual(expect.objectContaining({ role: "tool", tool_call_id: reply.id }));
-    if (reply.reasoningContent) expect(history[i]!.reasoning_content).toBe(reply.reasoningContent);
+    if (reply.reasoningContent) {
+      expect(history[i]!.reasoning_content, `reasoning_content for ${reply.id}`).toBe(reply.reasoningContent);
+    }
   }
 }
 
@@ -2104,7 +2106,7 @@ describe("acp:opencode MCP gateway and Chat Completions accounting", () => {
     expectChatHistory(continuationBody, [reply]);
     const missingReasoning = structuredClone(continuationBody);
     delete array(missingReasoning.messages)[2]!.reasoning_content;
-    expect(() => expectChatHistory(missingReasoning, [reply])).toThrow(reply.reasoningContent);
+    expect(() => expectChatHistory(missingReasoning, [reply])).toThrow("reasoning_content for call_1");
     expect(toolDefinitionBytes(primaryBody)).toBe(jsonBytes(installed));
     expect(toolDefinitionBytes(continuationBody) - jsonBytes(installed)).toBe(jsonBytes(discoveryContent));
     const samples: Sample[] = [
