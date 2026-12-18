@@ -5331,6 +5331,7 @@ class DesktopAppServerService {
         isLocalOnly: (projectKey) => localBases.has(projectKey),
         localBaseRef: (projectKey) => localBases.get(projectKey),
         readDeliveryBaseBranch: deliveryBase,
+        readDeliveryRemoteName: (_cwd, projectKey) => deliveryRemotes.get(projectKey),
         readLandingWarning: (projectKey, baseRef) => {
           const existing = landingWarnings.get(projectKey);
           if (existing) return existing;
@@ -6150,7 +6151,7 @@ class DesktopAppServerService {
           .map(([key]) => key);
         return this.readLocalOnlyFactoryItems(keys, { launch: true });
       },
-      ready: (item) => this.factoryLaunchReady(item),
+      ready: (item, setup) => this.factoryLaunchReady(item, setup),
       ownsClaim: () => this.factoryLaunchLeaseHeld(),
       confirm: (item) => this.confirmFactoryLaunch(item),
       failed: (error) => logDebug("Factory launch observation failed", { error: String(error) }),
@@ -6170,7 +6171,7 @@ class DesktopAppServerService {
     return !registry.isRestartGateClosed() && registry.getStartupProviderRefreshStatus()?.state === "ready";
   }
 
-  private factoryLaunchReady(item: FactoryLocalItem): boolean {
+  private factoryLaunchReady(item: FactoryLocalItem, setup?: Awaited<ReturnType<FactoryLaunchOwner["readSetup"]>>): boolean {
     if (!this.factoryLaunchLeaseHeld()) return false;
     const config = getExistingDesktopConfigStore()?.read("factory");
     const library = config?.workflowLibrary;
@@ -6179,9 +6180,11 @@ class DesktopAppServerService {
     if (!library || !item.worktreePath || assignment?.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID
       || !hasFactoryAutomaticWorkflowGrant(item.projectKey, config)
       || automation?.mode !== "live" || automation.paused || automation.excludedThreadRefs.includes(item.threadRef)) return false;
-    const plan = resolveFactoryLaunchPlan(item.projectKey, item.worktreePath, item.branch, item.baseBranch, library,
-      resolveEffectiveProjectWorkflow(item.projectKey, library));
-    if (item.policyKey !== plan.policyKey) return false;
+    if (setup) {
+      // The repository can narrow publication to Ask even when the profile allows Ready.
+      const plan = resolveFactoryLaunchPlan(item.projectKey, item.worktreePath, item.branch, item.baseBranch, library, setup.workflow);
+      if (item.policyKey !== plan.policyKey) return false;
+    }
     const registry = getDesktopBackendRegistry();
     const key = buildThreadIdentityKey(item.backend, item.threadId);
     return !this.runningFactoryWorkflowSteps.has(key) && !this.openingFactoryPullRequests.has(key)
@@ -6217,8 +6220,8 @@ class DesktopAppServerService {
 
   async approveFactoryLaunch(request: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload> {
     if (!this.factoryLaunchScheduler) throw new Error("Wait for the local Factory owner to finish starting.");
-    await this.factoryLaunchScheduler.approve(request);
-    return { ok: true, action: "opened_pr" };
+    const action = await this.factoryLaunchScheduler.approve(request);
+    return { ok: true, action };
   }
 
   private scheduleAutomaticFactorySteps(items: readonly FactoryLocalItem[]) {

@@ -59,7 +59,7 @@ export interface FactoryAutomaticSchedulerPorts {
   owner: FactoryLaunchOwner;
   discover(): Promise<FactoryLocalItem[]>;
   /** Synchronous final lease, activity and grant fence. */
-  ready(item: FactoryLocalItem): boolean;
+  ready(item: FactoryLocalItem, setup?: FactoryProjectSetupSnapshot): boolean;
   /** A dispatched turn may already occupy the thread when its ID comes back. */
   ownsClaim?(): boolean;
   /** Fresh owner activity, intended checkout, branch, head, base and cleanliness. */
@@ -82,8 +82,16 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
     || (item.snoozedUntil ?? 0) > now || (run?.heldUntil ?? 0) > now
     || (item.ownerProjectKey && item.ownerProjectKey !== item.projectKey)
     || disposition.pausedAfter || disposition.pillKind === "paused") return;
-  const claim = run?.running?.claim;
-  if (run?.running && (!claim || run.workflowId !== item.workflowId)) return;
+  const pending = run?.running?.claim;
+  if (run?.running && (!pending || run.workflowId !== item.workflowId)) return;
+  // An interrupted verifier is read-only. An entirely new range needs its
+  // own investigation, and the old verifier's CAS can no longer complete it.
+  const superseded = pending && run?.running?.stepId === "verify"
+    && (pending.baseOid !== git.baseTipCommit || pending.headOid !== item.headOid)
+    && pending.projectKey === item.projectKey && pending.worktreePath === item.worktreePath
+    && pending.branch === item.branch && pending.baseBranch === item.baseBranch
+    && disposition.nextStep?.step.id === "investigate";
+  const claim = superseded ? undefined : pending;
   const current = claim ? item.plan.find((entry) => entry.step.id === run?.running?.stepId) : disposition.nextStep;
   if (!current || current.phase !== "pre_pr" || current.step.enabled === false) return;
   const step = current.step;
@@ -101,7 +109,7 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
     if (run?.failed?.stepId === step.id && (!run.failed.headOid || run.failed.headOid === item.headOid)
       && (!run.failed.baseOid || run.failed.baseOid === git.baseTipCommit)
       && (!run.failed.policyKey || run.failed.policyKey === item.policyKey)) return;
-    if (run?.done.some((done) => done.stepId === step.id && done.headOid === item.headOid
+    if (step.kind === "open_pr" && run?.done.some((done) => done.stepId === step.id && done.headOid === item.headOid
       && done.baseOid === git.baseTipCommit && done.policyKey === item.policyKey)) return;
   }
   const approved = Boolean(approval || claim?.approved);
@@ -123,7 +131,7 @@ function authorized(setup: FactoryProjectSetupSnapshot, item: FactoryLocalItem, 
     && (setup.effectiveMode === "semi_auto" || setup.effectiveMode === "enforce")
     && automation.mode === "live" && !automation.paused && !automation.excludedThreadRefs.includes(item.threadRef)
     && (step.kind !== "review" && step.kind !== "prompt" || (Number.isFinite(automation.spendUsd) && automation.spendUsd > 0
-      && Number.isFinite(automation.turnMaxUsd) && (automation.turnMaxUsd ?? 0) > 0))
+      && typeof automation.turnMaxUsd === "number" && Number.isFinite(automation.turnMaxUsd) && automation.turnMaxUsd >= 0))
     && Boolean(plan.digest) && !plan.holds.length && plan.digest === setup.assignment.attestedPlanDigest
     && workflow.workflowId === item.workflowId && workflow.prMode === item.prMode
     && isDeepStrictEqual(effective, step)
@@ -148,7 +156,11 @@ function settle(run: FactoryWorkflowRun, input: FactoryLaunchInput, result: Fact
     const valid = evidence.stepId === step.id && evidence.policyKey === policyKey && evidence.headOid && evidence.baseOid
       && (step.kind === "rebase" || evidence.baseOid === baseOid)
       && (step.kind === "prompt" || step.kind === "rebase" || step.kind === "review" || evidence.headOid === headOid)
-      && (step.kind !== "review" || evidence.reviewedHeadOid === evidence.headOid)
+      && (step.kind !== "review" || (evidence.reviewId?.trim() && evidence.reviewedHeadOid === evidence.headOid))
+      && (step.kind !== "verify" || (evidence.reviewedHeadOid === evidence.headOid
+        && evidence.verification?.claimId === input.claimId && evidence.verification.signature
+        && evidence.verification.commands.length && evidence.verification.commands.every((command) =>
+          command.exitCode === 0 && command.outputDigest)))
       && (!investigation || (step.kind === "review" && investigation.stepId === "investigate"
         && investigation.policyKey === policyKey && investigation.headOid === evidence.headOid && investigation.baseOid === baseOid));
     if (valid) {
@@ -184,18 +196,23 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
     try {
       const setup = await owner.readSetup(projectKey);
       const planDigest = setup.plan.digest;
-      const previous = item.run?.running?.claim;
+      const previous = item.run?.running?.stepId === step.id ? item.run.running.claim : undefined;
       if (!authorized(setup, item, step, approved) || (previous && previous.planDigest !== planDigest)) return;
       await ports.confirm(item);
-      if (disposed || !ports.ready(item) || !isDeepStrictEqual(read(item), item.run)) return;
+      if (disposed || !ports.ready(item, setup) || !isDeepStrictEqual(read(item), item.run)) return;
       const claim = previous ?? {
         claimId: randomUUID(), projectKey, worktreePath, branch, baseBranch, headOid, baseOid, policyKey, planDigest, approved,
       };
       if (!previous) {
         const at = now();
         const base = item.run ?? { backend, threadId, workflowId: item.workflowId, done: [], resumedGates: [], updatedAt: at };
+        // A replacement review invalidates even a same-SHA verification:
+        // verification signs the identity of the prerequisite receipts.
+        const invalid = new Set(item.plan.slice(item.plan.findIndex((entry) => entry.step.id === step.id))
+          .filter((entry) => entry.step.kind !== "open_pr").map((entry) => entry.step.id));
         const next = append({
           ...base, workflowId: item.workflowId,
+          done: base.done.filter((receipt) => !invalid.has(receipt.stepId)),
           running: { stepId: step.id, startedAt: at, claim },
         }, step, "started", headOid, at);
         if (!store.compareAndSet(item.run, next)) return;
@@ -209,12 +226,12 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
           throw new Error("Factory ownership, plan or grant changed. Refresh the project.");
         }
         await ports.confirm(item);
-        if (disposed || !ports.ready(item) || !isDeepStrictEqual(read(item), run)) {
+        if (disposed || !ports.ready(item, live) || !isDeepStrictEqual(read(item), run)) {
           throw new Error("The thread or its Factory claim changed. Refresh the workflow.");
         }
       };
       const input: FactoryLaunchInput = {
-        item, backend, threadId, projectKey, ownerProjectKey: projectKey, baseBranch, ...selection,
+        item: { ...item, run }, backend, threadId, projectKey, ownerProjectKey: projectKey, baseBranch, ...selection,
         automation: setup.automation, openPrAuthority: setup.openPrAuthority, planDigest,
         claimId: claim.claimId, resume: Boolean(previous), authorize,
       };
@@ -265,6 +282,7 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       const result = item && await advance(item, payload);
       if (!result) throw new Error("Approval is stale or the thread is no longer eligible. Refresh Factory.");
       if (result.status === "blocked") throw new Error(result.reason);
+      return result.status === "running" ? "opening_pr" : "opened_pr";
     },
   };
 }

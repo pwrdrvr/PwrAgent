@@ -536,8 +536,10 @@ export function threadHasOpenPr(thread: NavigationThreadSummary): boolean {
   return thread.prs?.some(isOpenPr) ?? false;
 }
 
-export function normalizeFactoryLocalProjectKey(thread: NavigationThreadSummary): string | undefined {
-  const linked = thread.linkedDirectories[0];
+export function normalizeFactoryLocalProjectKey(
+  thread: NavigationThreadSummary, directories = thread.linkedDirectories,
+): string | undefined {
+  const linked = directories[0];
   if (linked?.worktreePath && (!thread.projectKey || thread.projectKey === linked.worktreePath
     || thread.projectKey === `directory:${linked.worktreePath}`)) return `directory:${linked.path}`;
   if (thread.projectKey?.startsWith("directory:")) return thread.projectKey;
@@ -545,8 +547,7 @@ export function normalizeFactoryLocalProjectKey(thread: NavigationThreadSummary)
   const checkoutKey = thread.checkoutProject?.key;
   if (checkoutKey?.startsWith("directory:")) return checkoutKey;
   if (checkoutKey) return `directory:${checkoutKey}`;
-  const primary = thread.linkedDirectories[0];
-  if (primary?.path) return `directory:${primary.path}`;
+  if (linked?.path) return `directory:${linked.path}`;
   return undefined;
 }
 
@@ -564,10 +565,11 @@ export function indexFactoryOwnershipThreads(threads: readonly FactoryOwnershipT
   const addRepo = (key: string | undefined, thread: FactoryOwnershipThreadSummary) =>
     add(byRepository, normalizeCanonicalRepositoryKey(key), thread);
   for (const thread of threads) {
-    add(byProject, normalizeFactoryLocalProjectKey(thread), thread);
+    const directories = thread.linkedDirectories;
+    add(byProject, normalizeFactoryLocalProjectKey(thread, directories), thread);
     addRepo(thread.primaryGitRepository, thread);
     addRepo(thread.gitOriginUrl, thread);
-    for (const directory of thread.linkedDirectories) {
+    for (const directory of directories) {
       add(byProject, `directory:${directory.path}`, thread);
       addRepo(directory.repositoryKey, thread);
       for (const key of directory.repositoryKeys ?? []) addRepo(key, thread);

@@ -65,7 +65,7 @@ export function automaticFixture(authority: "auto_ready" | "ask" = "auto_ready",
         events.push(input);
         return { status: "completed", evidence: {
           stepId: input.step.id, headOid: input.headOid, baseOid: input.baseOid, policyKey: input.policyKey, at: 100,
-          reviewedHeadOid: input.headOid,
+          reviewedHeadOid: input.headOid, reviewId: "independent",
           ...(input.step.kind === "verify" ? { verification: {
             claimId: input.claimId, signature: "sig", commands: [{ command: "test", exitCode: 0, outputDigest: "output" }],
           } } : {}),

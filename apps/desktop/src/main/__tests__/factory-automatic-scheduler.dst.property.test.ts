@@ -211,3 +211,56 @@ it("a lost publication acknowledgement resumes one claim only on the next observ
   expect(events.at(-1)).toMatchObject({ resume: true, claimId });
   expect(ids(events.filter((event) => !event.resume))).toEqual(sequence);
 });
+
+it("admits an explicitly attested zero turn cost and holds unknown or invalid bounds", async () => {
+  for (const turnMaxUsd of [0, undefined, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const { setup, ports, events } = automaticFixture();
+    setup.automation.turnMaxUsd = turnMaxUsd;
+    const owner = createFactoryAutomaticScheduler(ports);
+    owner.request();
+    await owner.drain();
+    expect(ids(events)).toEqual(turnMaxUsd === 0 ? sequence : []);
+  }
+});
+
+it("an interrupted verification cannot strand a new base or certify it with the old receipt", async () => {
+  const { ports, events, item, git } = automaticFixture();
+  const firstBase = git.baseTipCommit;
+  const complete = ports.owner.advance;
+  ports.owner.advance = async (input) => {
+    if (input.step.kind !== "verify" || input.baseOid !== firstBase) return complete(input);
+    await input.authorize();
+    events.push(input);
+    return { status: "running" };
+  };
+  const first = createFactoryAutomaticScheduler(ports);
+  first.request();
+  await first.drain();
+  first.dispose();
+  expect(item().run?.running?.stepId).toBe("verify");
+  git.baseTipCommit = "f".repeat(40);
+  const second = createFactoryAutomaticScheduler(ports);
+  second.request();
+  await second.drain();
+  expect(ids(events)).toEqual([...sequence.slice(0, -1), ...sequence]);
+  expect(item().run?.done.every((receipt) => receipt.baseOid === git.baseTipCommit)).toBe(true);
+});
+
+it.each(["review", "verify"])("replaces a stale %s receipt on the same range before publication", async (step) => {
+  const { ports, events, item } = automaticFixture("ask");
+  const owner = createFactoryAutomaticScheduler(ports);
+  owner.request();
+  await owner.drain();
+  const prior = item().run!;
+  const stale = structuredClone(prior);
+  const receipt = stale.done.find((entry) => entry.stepId === step)!;
+  if (step === "review") delete receipt.reviewId;
+  else delete receipt.verification;
+  expect(ports.store.compareAndSet(prior, stale)).toBe(true);
+  expect(item().disposition.nextStep).toMatchObject({ stale: true, step: { id: step } });
+  events.length = 0;
+  owner.request();
+  await owner.drain();
+  expect(ids(events)).toEqual(step === "review" ? ["review", "rebase", "verify"] : ["verify"]);
+  expect(item().disposition.nextStep?.step.kind).toBe("open_pr");
+});
