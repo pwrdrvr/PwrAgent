@@ -1,0 +1,7 @@
+{
+  "dispatch": {"commits":3,"statements":4,"rowsChanged":3,"observedWalBytes":24752},
+  "retry": {"commits":0,"statements":0,"rowsChanged":0,"observedWalBytes":0},
+  "complete": {"commits":1,"statements":1,"rowsChanged":1,"observedWalBytes":8240},
+  "legacy-stale": {"commits":1,"statements":2,"rowsChanged":2,"observedWalBytes":12360},
+  "prune": {"commits":1,"statements":1,"rowsChanged":5,"observedWalBytes":8240}
+}
