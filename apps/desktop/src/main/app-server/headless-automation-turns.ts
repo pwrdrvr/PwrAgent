@@ -1,3 +1,4 @@
+import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
 import { extractFirstMeaningfulTextInput } from "@pwragent/owner-core/thread-title-lifecycle";
 import type { ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
@@ -112,6 +113,7 @@ export class HeadlessAutomationTurns {
     suppressBindingBroadcast?: boolean;
     /** The workflow journal must be able to read this exact turn after a restart. */
     persistWorkflowTurn?: true;
+    workflowAdmission?: { signal: AbortSignal; authorize: () => Promise<void> };
   }): Promise<{
     backend: AppServerBackendKind;
     headlessThreadId: string;
@@ -178,7 +180,7 @@ export class HeadlessAutomationTurns {
       backend: params.backend, threadId: params.agentThreadId, origin: "automation", routing: params.routing,
     };
     const routed = await this.routing?.route(request, baseSettings, cwd ? `directory:${cwd}` : undefined) ?? baseSettings;
-    const modelSettings = selected ? {
+    let modelSettings = selected ? {
       ...routed, ...await this.host().admitNewThreadModelSettings(params.backend, routed),
     } : routed;
     const input = prependAutomationRuntimeContext({
@@ -264,17 +266,37 @@ export class HeadlessAutomationTurns {
     for (const registration of mcp?.registrations ?? []) registration.bindThread(headlessThread.threadId);
     let turn: Awaited<ReturnType<BackendClient["startTurn"]>>;
     try {
-      turn = await this.host().threadStarts.admit({ backend: params.backend, threadId: headlessThread.threadId }, async () => !client
-        ? await this.claude!.startTurn({ threadId: headlessThread.threadId, input, executionMode, ...modelSettings, strictMcpConfig: true })
-        : await client.startTurn({
-        threadId: headlessThread.threadId,
-        input,
-        ...(cwd ? { cwd } : {}),
-        ...modelSettings,
-        approvalPolicy,
-        approvalsReviewer: modeSettings.approvalsReviewer,
-        sandbox,
-      }), cwd);
+      const start = async (retry: boolean) => {
+        const admission = params.workflowAdmission;
+        if (retry && admission && params.routing && this.routing) {
+          // Keep the same thread, checkout, registrations and provider. A
+          // terminal observed during start contradicts an ingress refusal.
+          if (record.pendingTerminalNotification) throw Error("Unconfirmed workflow turn");
+          this.host().assertThreadOwnership();
+          assertOwnerExecutionPolicy(getOwnerHostServices().runtimePolicy, params);
+          await admission.authorize();
+          await this.routing.refreshSelection(params.routing, params.backend, params.agentThreadId, {
+            providerId: codexProviderIdOfModel(modelSettings.model),
+          });
+          const next = await this.routing.route(request, {}, cwd ? `directory:${cwd}` : undefined);
+          modelSettings = { ...next, ...await this.host().admitNewThreadModelSettings(params.backend, next) };
+        }
+        admission?.signal.throwIfAborted();
+        return this.host().threadStarts.admit({ backend: params.backend, threadId: headlessThread.threadId }, async () => {
+          admission?.signal.throwIfAborted();
+          if (retry && record.pendingTerminalNotification) throw Error("Unconfirmed workflow turn");
+          return !client
+            ? await this.claude!.startTurn({ threadId: headlessThread.threadId, input, executionMode, ...modelSettings, strictMcpConfig: true })
+            : await client.startTurn({
+              threadId: headlessThread.threadId, input,
+              ...(cwd ? { cwd } : {}),
+              ...modelSettings, approvalPolicy, approvalsReviewer: modeSettings.approvalsReviewer, sandbox,
+            });
+        }, cwd);
+      };
+      turn = params.workflowAdmission && params.routing && this.routing && selected
+        ? await this.routing.startSelected(params.routing, params.agentThreadId, params.workflowAdmission.signal, start)
+        : await start(false);
     } catch (error) {
       this.headlessAutomationTurns.delete(pendingKey);
       if (!client && !params.persistWorkflowTurn) this.claude?.releaseEphemeralThread(headlessThread.threadId);

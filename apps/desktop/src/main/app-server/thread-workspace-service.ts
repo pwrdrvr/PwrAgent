@@ -2914,13 +2914,13 @@ export class ThreadWorkspaceService {
     const handoffRefusal = this.handoffProjectRefusal(request);
     if (handoffRefusal) return threadOrchestrationFailure(PROJECT_PAUSED_ERROR_CODE, handoffRefusal);
     let backend = request.args.backend ?? sourceBackend;
-    const script = request.scriptRouting;
+    const script = request.scriptRouting?.taskOnly ? undefined : request.scriptRouting;
     const routing = script ? { callerKind: "script", stepKind: "handoff", provenance: script.provenance }
       : { callerKind: "handoff", stepKind: "subagent" };
     let route: TurnRouteDecision | undefined;
     const report = (decision: TurnRouteDecision) => {
       route = decision;
-      script?.report(decision);
+      request.scriptRouting?.report(decision);
     };
     let selection;
     try {
@@ -2948,7 +2948,7 @@ export class ThreadWorkspaceService {
       try {
         request.signal?.throwIfAborted();
         void assigned.dispatch(request.context, agent, request.args.task, {}, "assigned_agent", pending.signal, request.args.title,
-          undefined, undefined, selection, report, script, child => {
+          undefined, undefined, selection, report, request.scriptRouting, child => {
             detach();
             onCreated?.(child);
             admitted.resolve({ ok: true, data: {
@@ -3706,7 +3706,7 @@ export class ThreadWorkspaceService {
           "Child thread exists; starting the delegated turn. Do not create a replacement handoff.",
       });
       onCreated?.({ backend, threadId });
-      const turn = await this.host().startTurn({
+      const start = () => this.host().startTurn({
         routing,
         backend,
         threadId,
@@ -3727,6 +3727,24 @@ export class ThreadWorkspaceService {
         approvalPolicy: inheritedSettings.approvalPolicy,
         sandbox: inheritedSettings.sandbox,
       });
+      const service = this.host().turnRouting;
+      const turn = service?.hasSelection?.(routing)
+        ? await service.startSelected(routing, threadId, request.signal, async retry => {
+          if (retry) {
+            await request.scriptRouting?.recheck?.();
+            const mode = await this.host().resolveAgentCallerExecutionMode(request.context);
+            const tools = this.host().assignedAgents?.store.tools(request.context);
+            const current = await this.context.stores.threads.getThreadOverlayState({ backend: sourceBackend, threadId: sourceThreadId });
+            if (this.handoffProjectRefusal(request) || mode !== callerExecutionMode || checkAgentAccessRequest(mode, request.args)
+              || (tools && !tools.includes("handoff_task"))
+              || await this.host().resolveThreadEnvironmentCwd(sourceBackend, sourceThreadId, current) !== callerCwd) {
+              throw Error("Handoff access changed during dispatch.");
+            }
+            request.signal?.throwIfAborted();
+          }
+          return start();
+        })
+        : await start();
       if (route?.trace) {
         const { model, reasoningEffort, serviceTier } = route.effective;
         Object.assign(inheritedSettings, {

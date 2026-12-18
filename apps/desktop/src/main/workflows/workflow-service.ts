@@ -1,4 +1,5 @@
 import { WorkflowEventWaits } from "./workflow-event-waits";
+import { withModelProviderSlot as withConflictWorkerSlot } from "../model-provider-slot";
 import { WorkflowTasks, WorkflowTurnFailed } from "./workflow-tasks";
 import { previewWorkflowRun } from "./workflow-run-preview";
 import { effectiveSetup } from "@pwragent/shared/workflow-setup";
@@ -68,42 +69,7 @@ type WorkflowScheduling = {
 type TerminalListener = (event: AgentEvent) => void;
 type Observe = (actor: WorkflowActor, node: Wait) => Promise<WorkflowObservation>;
 
-export async function withConflictWorkerSlot<T>(
-  host: Pick<DesktopBackendRegistry, "getProviderConcurrencyScheduler" | "onProviderConcurrencyAdmitted">,
-  provider: WorkflowActor["backend"], automationRunId: string, signal: AbortSignal, start: () => Promise<T>,
-): Promise<T> {
-  const scheduler = host.getProviderConcurrencyScheduler();
-  // This namespace routes admissions to PR listeners instead of the ordinary
-  // turn queue. Each isolated worker owns a distinct slot, even for one PR.
-  const id = "pr-auto-dispatch:conflict-worker:" + automationRunId;
-  let acquired = false;
-  let completed = false;
-  const ready = Promise.withResolvers<void>();
-  const admit = () => {
-    acquired = true;
-    ready.resolve();
-  };
-  const unsubscribe = host.onProviderConcurrencyAdmitted(entries => {
-    if (entries.some(entry => entry.id === id)) admit();
-  });
-  const abort = () => ready.resolve();
-  signal.addEventListener("abort", abort, { once: true });
-  try {
-    signal.throwIfAborted();
-    const slot = scheduler.requestSlot({ id, provider, threadKey: id, tier: "background" });
-    if (slot.acquired) admit();
-    await ready.promise;
-    signal.throwIfAborted();
-    const result = await start();
-    completed = true;
-    return result;
-  } finally {
-    signal.removeEventListener("abort", abort);
-    unsubscribe();
-    if (acquired) scheduler.releaseSlot(provider, id, completed ? "completed" : signal.aborted ? "cancelled" : "failed");
-    else scheduler.cancelWait(id);
-  }
-}
+export { withConflictWorkerSlot };
 
 export class WorkflowService {
   private readonly subscriptions = new WorkflowEventWaits();
@@ -824,6 +790,12 @@ export class WorkflowService {
             }
             return this.host.callScriptTool(actor, node.name, args, signal);
           case "agent_turn": {
+            const recheck = () => {
+              signal.throwIfAborted();
+              if (!origin.taskId) return;
+              const task = this.store.task(actor, origin.taskId);
+              workflowCheck(task.status === "dispatching" && task.deadline > Date.now(), "task no longer active");
+            };
             const { service } = await this.host.promptTemplateOwner({
               ...actor, transport: "mcp", ...(forge ? { scriptProject: forge.project } : {}),
             }, true);
@@ -846,7 +818,7 @@ export class WorkflowService {
                 workflowCheck(assigned, "assigned agent service");
                 const receipt = latest;
                 return await assigned.dispatch(actor, agent, prompt, vars, "workflow", signal, node.template, undefined,
-                  { origin, accepted, forgeProject: forge?.project, prompt: receipt }, node.selection, reportRoute);
+                  { origin, accepted, recheck, forgeProject: forge?.project, prompt: receipt }, node.selection, reportRoute);
               }
             } catch (error) {
               if (error instanceof PromptSkipped) return { skipped: true };
@@ -872,6 +844,18 @@ export class WorkflowService {
               workflowCheck(node.backend, "worker backend");
               return node.selector && await serviceRouting?.handoff(routing, node.backend, node, undefined, reportRoute) || node;
             })();
+            const selected = serviceRouting?.hasSelection?.(routing);
+            const authorize = async () => {
+              await this.authorize(actor, args);
+              if (forge) {
+                const roots = await this.host.resolveThreadFileAccessRoots(actor.backend, actor.threadId);
+                workflowCheck(roots.includes(forge.project), "Forge project outside worker scope");
+              } else {
+                workflowCheck(await this.host.resolveThreadWorkspaceCwd(actor.backend, actor.threadId) === cwd, "worker workspace changed");
+              }
+              signal.throwIfAborted();
+              if (selected) recheck();
+            };
             let child: WorkflowActor | undefined;
             const startedAt = Date.now();
             const execute = () => this.terminal(automationRunId, signal, forge ? "worker" : "step", async () => {
@@ -880,6 +864,7 @@ export class WorkflowService {
                 input: [{ type: "text", text: prompt }], model: model.model, reasoningEffort: model.reasoningEffort, serviceTier: model.serviceTier,
                 automationRunId, automationName: "Workflow " + (node.role ?? step.node), suppressBindingBroadcast: true,
                 ...(origin.taskId ? { persistWorkflowTurn: true } : {}),
+                ...(selected ? { workflowAdmission: { signal, authorize } } : {}),
                 routing,
               });
               const target = { backend: model.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };
@@ -902,13 +887,10 @@ export class WorkflowService {
               return { text: p.finalText ?? "", turnId: p.turnId };
             });
             try {
-              const output = forge
+              const output = forge || selected
                 ? await withConflictWorkerSlot(this.host, model.backend, automationRunId, signal, async () => {
-                  // A wait can outlive the Agent's permissions or project link.
-                  await this.authorize(actor, args);
-                  const roots = await this.host.resolveThreadFileAccessRoots(actor.backend, actor.threadId);
-                  workflowCheck(roots.includes(forge.project), "Forge project outside worker scope");
-                  signal.throwIfAborted();
+                  // The same slot and step reservation cover at most one accepted turn.
+                  await authorize();
                   return execute();
                 })
                 : await execute();

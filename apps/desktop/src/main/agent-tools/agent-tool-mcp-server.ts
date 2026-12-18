@@ -1216,10 +1216,15 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     const schema = policy && name === "decisions_invoke" ? scriptDecisionSchema(tool.inputSchema) : tool.inputSchema;
     await validateScriptArguments(name, schema, args);
     await authorize();
+    const routing = policy?.scriptRouting ?? scriptRouting;
     const load = async () => {
       const response = await catalog.router.handleMcpToolCall({
         ...context, callId: randomUUID(), tool: name, args, signal, source: "script",
-        scriptProject: policy?.scriptProject, scriptRouting: policy?.scriptRouting ?? scriptRouting,
+        scriptProject: policy?.scriptProject,
+        scriptRouting: routing && { ...routing, recheck: async () => {
+          await routing.recheck?.();
+          await authorize();
+        } },
         ...(gateway ? { recheckScriptAccess: authorize } : {}),
       });
       if (response.isError) {

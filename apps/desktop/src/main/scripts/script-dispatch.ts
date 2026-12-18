@@ -144,9 +144,18 @@ export function scriptDispatch(
         promptReserved = true;
         const admit = () => {
           signal.throwIfAborted();
+          if (record.agentPromptCount || performance.now() >= deadline) denied();
           recordText(spec.prompt);
           record.agentPromptCount++;
           caller.reportSpend?.({ estimatedMicros: 100_000, measuredMicros: 0, tokens: 0 });
+          // Keep the guest's one-shot gate closed even after a refusal.
+          let held = true;
+          return () => {
+            if (!held || signal.aborted) return;
+            held = false;
+            record.agentPromptCount--;
+            caller.reportSpend?.({ estimatedMicros: 0, measuredMicros: 0, tokens: 0 });
+          };
         };
         if (caller.deferPromptAdmission) return caller.prompt(spec, signal, remainingMs, admit);
         admit();

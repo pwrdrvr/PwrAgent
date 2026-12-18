@@ -21799,6 +21799,7 @@ export class DesktopBackendRegistry {
    */
   async generateStructuredObject(params: {
     helper: HelperModelId;
+    requireExactModel?: boolean;
     signal?: AbortSignal;
     model?: string;
     reasoningEffort?: string;
@@ -21835,6 +21836,7 @@ export class DesktopBackendRegistry {
         prompt: params.prompt,
         schema: params.schema,
         ...(params.disableExecution ? { disableExecution: true } : {}),
+        ...(params.requireExactModel ? { requireExactModel: true } : {}),
         isMatch: (record) =>
           requiredKeys.every((key) =>
             structuredRequiredFieldMatches(params.schema, record, key)

@@ -21,7 +21,8 @@ export type ScriptCaller = {
   tool(name: string, args: ScriptData, signal: AbortSignal): Promise<unknown>;
   decision(args: ScriptData, signal: AbortSignal): Promise<unknown>;
   select?(spec: ScriptData, signal: AbortSignal): Promise<unknown>;
-  prompt(spec: ScriptPrompt, signal: AbortSignal, remainingMs: number, admit?: () => void): Promise<string>;
+  /** An owner-attested refusal before prompt submission releases the reservation. */
+  prompt(spec: ScriptPrompt, signal: AbortSignal, remainingMs: number, admit?: () => void | (() => void)): Promise<string>;
 };
 
 export function scriptScope(project: string, slug: string): string {

@@ -22,7 +22,9 @@ type Active = { stop: AbortController; result: Promise<WorkflowEntry>; handle: P
 
 function detail(entry: WorkflowEntry): WorkflowTaskDetail {
   const { taskId, status, runId, stepId, iteration, itemIndex, version, deadline, turn, redirectedToTodo, todoId } = entry;
-  return { taskId, status, runId, stepId, iteration, itemIndex, version, deadline, turn, redirectedToTodo, todoId };
+  const trace = entry.evidence?.routes?.at(-1)?.trace;
+  return { taskId, status, runId, stepId, iteration, itemIndex, version, deadline, turn, redirectedToTodo, todoId,
+    ...(trace ? { modelRoute: trace } : {}) };
 }
 
 function ended(status: WorkflowTaskStatus) {
@@ -203,7 +205,9 @@ export class WorkflowTasks {
       parent?.removeEventListener("abort", abort);
       try {
         if (signal.reason !== "shutdown") {
-          if (receipt && entry.kind === "child" && !entry.turn) receipt.estimatedMicros = 0;
+          // Keep the reservation if an attempted start may have reached the provider.
+          if (receipt && entry.kind === "child" && !entry.turn
+            && evidence?.routes?.at(-1)?.trace?.stopped !== "unconfirmed") receipt.estimatedMicros = 0;
           entry = this.transition(entry, status, { ...patch, receipt, evidence }, () => {
             transitioned = true;
             if (!start && entry.kind === "child" && entry.turn) this.host.assignedAgents?.store.finish(entry.turn, status);
@@ -457,10 +461,24 @@ export class WorkflowTasks {
       deadline: this.now() + duration, detached: waitForCompletion === false,
       fingerprint: createHash("sha256").update(canonicalJson([task, duration, waitForCompletion !== false])).digest("hex"),
     };
+    const evidence: NonNullable<WorkflowEntry["evidence"]> = {};
     return this.execute(entry, async (abort, admit, redirect) => {
       await this.check(entry);
       abort.throwIfAborted();
-      const context = scriptRouting ? { ...actor, scriptRouting } : actor;
+      const context = scriptRouting || task.selection ? { ...actor, scriptRouting: {
+        ...(scriptRouting ?? { taskOnly: true as const, provenance: "workflow" }),
+        report: (decision: import("@pwragent/shared/turn-routing").TurnRouteDecision) => {
+          (evidence.routes ??= []).push(decision);
+          scriptRouting?.report(decision);
+        },
+        recheck: async () => {
+          await scriptRouting?.recheck?.();
+          await this.check(entry);
+          const live = this.store.task(actor, entry.taskId);
+          workflowCheck(live.status === "dispatching" && live.deadline > this.now(), "task no longer active");
+          abort.throwIfAborted();
+        },
+      } } : actor;
       const result = workflowObject(await this.host.callScriptTool(context, "handoff_task", task, abort));
       if (result.redirectedToTodo === true) {
         const todo = result.todo && typeof result.todo === "object" ? workflowObject(result.todo) : {};
@@ -472,6 +490,6 @@ export class WorkflowTasks {
       const turn = { backend, threadId, turnId };
       admit(turn);
       return this.resume({ ...entry, turn }, abort);
-    }, admission && (turn => admission.listener(turn, entry.taskId)), signal) as Promise<WorkflowTaskDetail & { output?: unknown }>;
+    }, admission && (turn => admission.listener(turn, entry.taskId)), signal, undefined, evidence) as Promise<WorkflowTaskDetail & { output?: unknown }>;
   }
 }

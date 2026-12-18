@@ -136,6 +136,7 @@ export type WorkflowPreview = WorkflowSetup & {
 export type WorkflowTaskStatus = "dispatching" | "running" | "completed" | "failed" | "timeout"
   | "cancelled" | "redirected_to_todo" | "unknown";
 export type WorkflowTaskDetail = {
+  modelRoute?: import("./turn-routing").FactoryRouteTrace;
   taskId: string;
   status: WorkflowTaskStatus;
   runId: string;

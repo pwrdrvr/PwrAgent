@@ -1,5 +1,7 @@
 import type { ScriptServiceRequest, ScriptServiceResponse } from "@pwragent/shared/script-services";
 import { ScriptServicesController, type ActionSession } from "./script-services";
+import { ModelStartRefused } from "@pwragent/owner-core/ordered-model-dispatch";
+import { withModelProviderSlot } from "../model-provider-slot";
 import { parseFactorySelection, parseTurnRouteContext, type TurnRouteDecision } from "@pwragent/shared/turn-routing";
 import { checkWorkflowTool, type WorkflowNode } from "@pwragent/shared/workflow-graph";
 import type { WorkflowConnector } from "@pwragent/shared/workflow-setup";
@@ -36,7 +38,8 @@ import { runScript, runScriptFixture } from "./script-runner";
 
 type Host = Pick<DesktopBackendRegistry, "assignedAgents" | "getThreadAgentMetadata" | "resolveThreadFileAccessRoots"
   | "currentTurnInputSource" | "turnRouting" | "isResearchDecisionsReady"
-  | "resolveAgentCallerExecutionMode" | "callScriptTool" | "generateStructuredObject" | "generateScriptAcpAnswer">;
+  | "resolveAgentCallerExecutionMode" | "callScriptTool" | "generateStructuredObject" | "generateScriptAcpAnswer">
+  & Partial<Pick<DesktopBackendRegistry, "getProviderConcurrencyScheduler" | "onProviderConcurrencyAdmitted">>;
 type Actor = AutomationAgentAssignment & { turnId?: string };
 
 type ForgeContext = {
@@ -444,35 +447,76 @@ export class ScriptService {
       },
       prompt: async (spec, abort, remainingMs, admit) => {
         const deadline = performance.now() + remainingMs;
-        const selected = await select(spec, "prompt");
-        const timeoutMs = Math.floor(deadline - performance.now());
-        if (timeoutMs <= 0) throw Error("Script deadline exceeded");
-        if (actionSession) await actionSession.authorize();
-        return this.prompt({ ...spec, ...selected }, project, abort, timeoutMs, admit);
+        const request = route(spec, "prompt");
+        const routing = this.host.turnRouting;
+        const selection = spec.selection ?? routing?.groupSelection?.(request);
+        const call = async (selected: Partial<ScriptPrompt>) => {
+          if (actionSession) await actionSession.authorize();
+          abort.throwIfAborted();
+          const timeoutMs = Math.floor(deadline - performance.now());
+          if (timeoutMs <= 0) throw Error("Script deadline exceeded");
+          return this.prompt({ ...spec, ...selected }, project, abort, timeoutMs, admit, !!selection);
+        };
+        if (!selection || !routing) return call(await select(spec, "prompt"));
+
+        const tags = { callerKind: "script", stepKind: "prompt" };
+        const { backend } = await routing.prepareSelection(tags, request, selection, report);
+        const run = () => routing.startSelected(tags, actor.threadId, abort, async () => {
+          const location = await this.location(actor);
+          abort.throwIfAborted();
+          const root = forge ? location.roots.find(path => path === project) : location.root;
+          if (forge ? !root : location.project !== project) throw new ScriptToolError("CAPABILITY_DENIED");
+          const current = this.registry.get(script.manifest.slug, root,
+            { scope: script.scope, revision: script.revision }, location.access, true);
+          if (!current.manifest.capabilities.agentPrompt) throw new ScriptToolError("CAPABILITY_DENIED");
+          const selected = await routing.route({ backend, threadId: actor.threadId, routing: tags }, {});
+          if (selected.routedApiKeyId || selected.serviceTier || !selected.model) throw Error("Unsupported prompt route");
+          return call({ backend, ...selected });
+        });
+        if (!this.host.getProviderConcurrencyScheduler || !this.host.onProviderConcurrencyAdmitted) {
+          throw Error("Prompt capacity unavailable");
+        }
+        return withModelProviderSlot({
+          getProviderConcurrencyScheduler: () => this.host.getProviderConcurrencyScheduler!(),
+          onProviderConcurrencyAdmitted: fn => this.host.onProviderConcurrencyAdmitted!(fn),
+        }, backend, randomUUID(), abort, run);
       },
     }, scriptRunStore(this.registry.store, script.manifest, script.revision, merge, journal?.recovering, actionSession?.store), signal, runTimeoutMs, journal)
       .then((record) => ({ ...record, revision: script.revision, sourceHash: script.manifest.sourceHash }));
   }
 
-  private async prompt(spec: ScriptPrompt, project: string, signal: AbortSignal, timeoutMs: number, admit?: () => void) {
+  private async prompt(spec: ScriptPrompt, project: string, signal: AbortSignal, timeoutMs: number,
+    admit?: Parameters<ScriptCaller["prompt"]>[3], exact = false) {
     const backend = spec.backend ?? "codex";
     if ((backend !== "codex" && !hasAcpStructuredHelper(backend)) || (spec.cwd && spec.cwd !== project)) {
       throw new Error("Expected a supported data-only helper and the current project");
     }
     signal.throwIfAborted();
     assertDesktopProviderAutomationAllowed({ provider: backend, callerOrigin: "automation" });
-    admit?.();
+    const release = admit?.();
     const limit = spec.maxTokens ?? 1024;
     const request = {
       signal,
+      ...(exact ? { requireExactModel: true } : {}),
       turnTimeoutMs: timeoutMs,
       system: "Answer in the text field using at most " + limit + " tokens.",
       prompt: spec.prompt, model: spec.model, reasoningEffort: spec.reasoningEffort,
       schema: { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false },
     };
-    const response = backend === "codex"
-      ? await this.host.generateStructuredObject({ ...request, helper: "automation_prompts", disableExecution: true, timeoutMs })
-      : await this.host.generateScriptAcpAnswer({ ...request, backend, maxOutputChars: limit + 128 });
+    let response;
+    try {
+      response = backend === "codex"
+        ? await this.host.generateStructuredObject({ ...request, helper: "automation_prompts", disableExecution: true, timeoutMs })
+        : await this.host.generateScriptAcpAnswer({ ...request, backend, maxOutputChars: limit + 128 });
+      if (exact && backend === "codex" && response.status === "unavailable"
+        && response.reason === "configured_helper_model_unavailable"
+        && response.helperTurnId === undefined && response.tokenUsage === undefined) {
+        throw new ModelStartRefused("model_unavailable");
+      }
+    } catch (error) {
+      if (error instanceof ModelStartRefused && release) release();
+      throw error;
+    }
     signal.throwIfAborted();
     if (response.status !== "ok") throw new Error("Script helper unavailable");
     const { text } = scriptObject(response.object);

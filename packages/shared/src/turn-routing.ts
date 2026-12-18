@@ -23,7 +23,17 @@ export type FactorySelection = {
   reason?: string;
 };
 export type FactoryDefaults = Partial<Record<"repository" | "role" | "engine" | "provider", TurnRouteTarget>>;
+export type ModelRefusal = "overloaded" | "rate_limited" | "model_unavailable";
+export type ModelFailure = {
+  index: number;
+  target: FactoryModel;
+  reason: ModelRefusal | "unconfirmed" | "cancelled";
+};
 export type FactoryRouteTrace = {
+  /** Only the owner can advance a dispatch. These fields are audit data. */
+  dispatchId?: string;
+  failures?: ModelFailure[];
+  stopped?: "exhausted" | "blocked" | "unconfirmed" | "cancelled";
   requested: FactorySelection;
   worker: FactoryWorker;
   source: keyof FactoryDefaults | "caller" | "rule";

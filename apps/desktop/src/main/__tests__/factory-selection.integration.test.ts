@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { ModelStartRefused } from "@pwragent/owner-core/ordered-model-dispatch";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
 import type { WorkflowRun, WorkflowStep } from "@pwragent/owner-core/workflow-graph-engine";
 import type { FactorySelection } from "@pwragent/shared/turn-routing";
@@ -573,4 +574,138 @@ it("stops before child creation and records a single rejection if all members di
   expect(create).not.toHaveBeenCalled();
   expect(client.startTurnCalls).toEqual([]);
   expect(store.recent()).toMatchObject([{ auditReason: "rejected", trace: { phase: "dispatch", hops: [0, 1, 2] } }]);
+});
+
+it("advances a live group when the exact helper refuses the model before starting, within one prompt budget", async () => {
+  const { call, host, store } = await fixture();
+  const generate = vi.spyOn(host, "generateStructuredObject")
+    .mockResolvedValueOnce({ status: "unavailable", reason: "configured_helper_model_unavailable" })
+    .mockResolvedValueOnce({ status: "ok", object: { text: "done" } });
+  await call("script_upsert", { slug: "fallback", scope: "agent", capabilities: { agentPrompt: true },
+    source: `export default async function(ctx) {
+      return await ctx.agent.prompt({ prompt: "PRIVATE TASK", selection: ctx.input.selection });
+    }` });
+  const result = await call("script_run", { slug: "fallback", scope: "agent", input: { selection } });
+  expect(generate.mock.calls.map(([request]) => request.model)).toEqual(["first", "second"]);
+  expect(result).toMatchObject({ status: "succeeded", result: "done", agentPromptCount: 1 });
+  expect(store.recent()[0]).toMatchObject({ effective: { model: "second" }, trace: {
+    chosenIndex: 2, requested: selection, failures: [{ index: 1, reason: "model_unavailable" }],
+  } });
+  expect(JSON.stringify(store.recent())).not.toContain("PRIVATE TASK");
+});
+
+it("keeps one durable task, child and accepted turn across provider refusal and redelivery", async () => {
+  const { host, call, client, server, store } = await fixture();
+  Object.assign(host, { agentToolMcpServer: server });
+  const start = vi.spyOn(client, "startTurn").mockRejectedValueOnce(new ModelStartRefused("overloaded"));
+  const create = vi.spyOn(client, "startThread");
+  const args = { stepId: "review", selection, task: "Review", workspaceMode: "none", waitForCompletion: false, timeoutMs: 60000 };
+  const task = await call("workflow_task_start", args);
+  expect(start.mock.calls.map(([params]) => params.model)).toEqual(["first", "second"]);
+  expect(create).toHaveBeenCalledTimes(1);
+  expect(task).toMatchObject({ status: "running", turn: { threadId: start.mock.calls[0]![0].threadId },
+    modelRoute: { chosenIndex: 2, failures: [{ index: 1, reason: "overloaded" }] } });
+  expect(await call("workflow_task_start", args)).toEqual(task);
+  expect(start).toHaveBeenCalledTimes(2);
+  expect(store.recent()[0]?.trace).toMatchObject({ failures: [{ index: 1, reason: "overloaded" }], chosenIndex: 2 });
+});
+
+it.each(["success", "exhausted", "ambiguous", "revoked"] as const)(
+  "keeps the workflow journal authoritative after provider failure (%s)", async scenario => {
+    const { call, host, client, store, graphs, finished } = await fixture();
+    const listeners = new Set<(event: AgentEvent) => void>();
+    const submit = host.startAutomationHeadlessTurn.bind(host);
+    Object.assign(host, {
+      onEvent: (listener: (event: AgentEvent) => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      startAutomationHeadlessTurn: async (params: Parameters<typeof submit>[0]) => {
+        const turn = await submit(params);
+        for (const listener of listeners) listener({ backend: "codex", notification: {
+          method: "thread/turnQueue/updated", params: {
+            automationRunId: params.automationRunId, status: "terminal", terminalStatus: "turn/completed", turnId: turn.turnId,
+          },
+        } } as AgentEvent);
+        return turn;
+      },
+    });
+    const start = vi.spyOn(client, "startTurn").mockImplementationOnce(async () => {
+      if (scenario === "ambiguous") throw Object.assign(Error("PRIVATE TASK 429"), { retryable: true, effects: "none" });
+      if (scenario === "revoked") store.delete(rule.id);
+      throw new ModelStartRefused("overloaded");
+    });
+    if (scenario === "exhausted") start.mockRejectedValueOnce(new ModelStartRefused("overloaded"));
+    const create = vi.spyOn(client, "startThread");
+    graphs.publish({
+      id: "route", slug: "route", version: 1, inputs: {}, limits: { maxStepsPerRun: 1, maxIterations: 1 },
+      nodes: [{ type: "agent_turn", id: "step", template: "work", selection, timeoutMs: 60000, costUsd: 1 }],
+      edges: [{ from: "step", port: "ok", exit: "done" }],
+    });
+    await call("workflow_trigger", { slug: "route", input: {} });
+    const run = await finished.promise;
+    const retried = scenario === "success" || scenario === "exhausted";
+    expect(start.mock.calls.map(([params]) => params.model)).toEqual(retried ? ["first", "second"] : ["first"]);
+    expect(create).toHaveBeenCalledTimes(1);
+    const success = scenario === "success";
+    expect(run.status).toBe(success ? "succeeded" : "failed");
+    const detail = await call("workflow_runs", { runId: run.id });
+    expect(JSON.stringify(detail)).not.toContain("PRIVATE TASK");
+    expect(detail).toMatchObject({ steps: [{ accounting: [{
+      taskStatus: success ? "completed" : "failed", estimatedMicros: success || scenario === "ambiguous" ? 1_000_000 : 0,
+      ...(success ? { requested: { effective: { model: "second" } } } : {}),
+    }] }] });
+    const trace = store.recent()[0]?.trace;
+    expect(trace?.failures?.map(f => f.reason)).toEqual(scenario === "ambiguous" ? ["unconfirmed"]
+      : scenario === "exhausted" ? ["overloaded", "overloaded"] : ["overloaded"]);
+    expect(trace?.stopped).toBe(success ? undefined : scenario === "revoked" ? "blocked"
+      : scenario === "ambiguous" ? "unconfirmed" : "exhausted");
+  },
+);
+
+it("persists exhaustion without billing refused helpers or reopening the guest shot", async () => {
+  const { call, host, store } = await fixture();
+  const generate = vi.spyOn(host, "generateStructuredObject")
+    .mockResolvedValue({ status: "unavailable", reason: "configured_helper_model_unavailable" });
+  await call("script_upsert", { slug: "refuse", scope: "agent", capabilities: { agentPrompt: true },
+    source: `export default async function(ctx) {
+      try { await ctx.agent.prompt({ prompt: "PRIVATE TASK", selection: ctx.input.selection }); } catch {}
+      return await ctx.agent.prompt({ prompt: "SECOND TASK", selection: ctx.input.selection });
+    }` });
+  const { result, writes } = await measureSqliteWrites(() =>
+    call("script_run", { slug: "refuse", scope: "agent", input: { selection } }));
+  expect(generate.mock.calls.map(([request]) => request.model)).toEqual(["first", "second"]);
+  expect(result).toMatchObject({ status: "failed", agentPromptCount: 0, frontierCostMicros: 0 });
+  const history = await call("script_runs", { slug: "refuse", scope: "agent" });
+  expect(JSON.stringify(history)).toContain('"stopped":"exhausted"');
+  expect(JSON.stringify(history)).not.toContain("PRIVATE TASK");
+  expect(store.recent()[0]?.trace?.failures?.map(f => f.index)).toEqual([1, 2]);
+  expectSqliteWriteBudget({ scenario: "factory-model-refusal",
+    note: "Two ordered prompt admissions, exhaustion and failed script receipt", writes });
+});
+
+it("never replays an invalid partial helper answer, even with a retryable-looking reason", async () => {
+  const { call, host, store } = await fixture();
+  const generate = vi.spyOn(host, "generateStructuredObject").mockResolvedValue({
+    status: "failed", reason: "configured_helper_model_unavailable", tokenUsage: { totalTokens: 23 },
+  });
+  await call("script_upsert", { slug: "partial", scope: "agent", capabilities: { agentPrompt: true },
+    source: `export default async function(ctx) {
+      return await ctx.agent.prompt({ prompt: "PRIVATE TASK", selection: ctx.input.selection });
+    }` });
+  expect(await call("script_run", { slug: "partial", scope: "agent", input: { selection } }))
+    .toMatchObject({ status: "failed", agentPromptCount: 1 });
+  expect(generate).toHaveBeenCalledTimes(1);
+  expect(store.recent()[0]?.trace?.stopped).toBe("unconfirmed");
+});
+
+it("recovers within a single assigned worker instead of starting a replacement", async () => {
+  const { host, client } = await fixture();
+  host.assignedAgents!.store.upsert({ ...singleton, mode: "isolated" });
+  const turns = completeAssignedTurns(host);
+  const start = vi.spyOn(client, "startTurn").mockRejectedValueOnce(new ModelStartRefused("overloaded"));
+  await host.assignedAgents!.dispatch(actor, singleton.slug, "Review", {}, "workflow", undefined, undefined,
+    undefined, { origin: { runId: "r", slug: "g", nodeId: "n" }, accepted: () => {} }, { ...selection, worker: reviewer });
+  expect(start.mock.calls.map(([params]) => params.model)).toEqual(["first", "second"]);
+  expect(new Set(turns.mock.calls.map(([ref]) => ref.threadId)).size).toBe(1);
 });

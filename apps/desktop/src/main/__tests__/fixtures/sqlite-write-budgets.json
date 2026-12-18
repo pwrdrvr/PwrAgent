@@ -28,6 +28,7 @@
   "script-object-migrate": {"commits": 2, "note": "Migrate and invoke one keyed method", "observedWalBytes": 28840, "rowsChanged": 6, "statements": 8},
   "script-object-failed": {"commits": 2, "note": "Invalid post-migration return preserves prior state", "observedWalBytes": 32960, "rowsChanged": 4, "statements": 6},
   "script-object-call": {"commits": 2, "note": "One scoped MCP method with durable state and a receipt", "observedWalBytes": 28840, "rowsChanged": 5, "statements": 6},
+  "factory-model-refusal": {"commits": 4, "note": "Two ordered prompt admissions, exhaustion and failed script receipt", "observedWalBytes": 32960, "rowsChanged": 4, "statements": 8},
   "native-reviewed-daybreak-start": {"commits": 3, "note": "Durable acceptance, dispatch and terminal receipt for one reviewed to-do start.", "observedWalBytes": 24752, "rowsChanged": 3, "statements": 4},
   "workflow-connector-read": {"commits": 0, "note": "Inspect pinned grants from MCP and desktop", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "workflow-handoff-replay": {"commits": 0, "note": "Reattach, inspect and cancel a terminal task", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
