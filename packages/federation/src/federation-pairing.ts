@@ -234,6 +234,7 @@ type PendingHandshake = {
 };
 
 type ActivePairingSession = {
+  connectEndpoint?: string;
   id: string;
   code: string;
   permissionRole: FederationPeerRole;
@@ -331,6 +332,7 @@ export class FederationPairingSessions {
       id: session.id,
       code: session.code,
       formattedCode: formatPairingCode(session.code),
+      ...(session.connectEndpoint ? { connectEndpoint: session.connectEndpoint } : {}),
       permissionRole: session.permissionRole,
       createdAt: session.createdAt,
       expiresAt: session.expiresAt,
@@ -406,6 +408,7 @@ export class FederationPairingSessions {
    * revoke the old unused invite token.
    */
   start(params: {
+    connectEndpoint?: string;
     invite: FederationInvitePayload;
     permissionRole: FederationPeerRole;
     enrollmentId?: string;
@@ -437,7 +440,10 @@ export class FederationPairingSessions {
       id: `pair-${randomBytes(12).toString("base64url")}`,
       code: this.generateCode(),
       permissionRole: params.permissionRole,
-      invite: { ...params.invite, expiresAt },
+      connectEndpoint: params.connectEndpoint,
+      invite: params.connectEndpoint
+        ? { ...params.invite, gatewayUrl: params.connectEndpoint, gatewayEndpoints: [params.connectEndpoint], expiresAt }
+        : { ...params.invite, expiresAt },
       enrollmentId: params.enrollmentId,
       createdAt,
       expiresAt,

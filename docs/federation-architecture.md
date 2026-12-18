@@ -78,6 +78,25 @@ remaining time and runs admission checks at the deadline while authorized.
 Resuming a setup with an existing DNS record never restarts the wait.
 The administration grant never goes to a phone or into the gateway record.
 
+### Desktop pairing through Connect
+
+An active sign-in gateway can issue a five-minute, single-use CPace v2
+code with contained access. The invitation inside the exchange carries the
+gateway identity and Noise pins and only the gateway’s public WSS origin.
+The listener and advertised routes for other peers stay unchanged.
+
+The joining desktop confirms the hostname and signs in to that host’s
+Cloudflare Access application with Managed OAuth. Its main process stages
+the grant for that window and sends the bearer only to the confirmed HTTPS
+pairing route, without following redirects. It checks the decrypted
+invitation against the same origin before saving the grant and installing
+the client configuration. The subsequent authenticated WSS enrollment
+consumes the invitation. Claiming the code alone does not establish a peer.
+
+The gateway needs no Cloudflare administration grant to issue the code.
+Service-token and mTLS gateways still export encrypted setup files for
+their per-client credentials. Older sign-in files remain importable.
+
 ## Trust Model
 
 - Cloudflare Tunnel is a reachability and edge-filtering layer. It can restrict
