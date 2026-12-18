@@ -261,6 +261,50 @@ describe("to-do dispatch model picker", () => {
     expect(fallback.getAttribute("aria-disabled")).toBe("true");
   });
 
+  it("shows Daybreak eligibility from the selected start machine for the same model", async () => {
+    const todo: ThreadTodo = {
+      ...base, backend: codex.backend, sourceProject: { key: "project", label: "Project", path: "/src/project" },
+      dispatchDefaults: { thread: codex },
+    };
+    const peer = { instanceId: "m5", label: "M5 Max", dispatchTarget: true };
+    const model = backends[1]!.launchpadOptions!.models![0]!;
+    const catalog: BackendSummary[] = [{ ...backends[1]!, launchpadOptions: { models: [{
+      ...model, availableAccessPrograms: { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" },
+    }] } }];
+    const api = { listBackends: vi.fn(async () => ({ fetchedAt: 1, backends: catalog })) };
+    render(<TodoDispatchProvider api={api} backends={backends} todos={[todo]}>
+      <ThreadTodoCard todo={todo} running={false} instances={[peer]} localMachine={{ instanceId: "m4", label: "M4 Mini" }}
+        onRun={vi.fn()} onResolve={vi.fn()} onStartReview={vi.fn()} onSetItemChecked={vi.fn()} />
+    </TodoDispatchProvider>);
+    async function chooseMachine(name: RegExp) {
+      await act(async () => { fireEvent.click(screen.getByTestId("todo-dispatch-machine")); });
+      await act(async () => { fireEvent.click(screen.getByRole("menuitemradio", { name })); });
+    }
+    await chooseMachine(/^M5 Max/);
+    expect(screen.getByTestId("todo-dispatch-machine").textContent).toContain("M5 Max");
+    const badge = { name: "Daybreak Blue" };
+    expect(within(await openPicker()).getByRole("img", badge)).toBeTruthy();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await chooseMachine(/^M4 Mini/);
+    expect(within(await openPicker()).queryByRole("img", badge)).toBeNull();
+  });
+
+  it("does not borrow Daybreak eligibility from the mounted thread when opening a local card", async () => {
+    const todo = { ...base, dispatchDefaults: { thread: codex } };
+    const model = backends[1]!.launchpadOptions!.models![0]!;
+    const mounted: BackendSummary[] = [{ ...backends[1]!, launchpadOptions: { models: [{
+      ...model, availableAccessPrograms: { cyber: ["daybreakRed"], daybreakAvailability: "available" },
+    }] } }];
+    const api = { listBackends: vi.fn(async () => ({ fetchedAt: 1, backends })) };
+    render(<TodoDispatchProvider api={api} backends={mounted} backendsTarget={{ scope: "remote", instanceId: "m5" }} todos={[todo]}>
+      <ThreadTodoCard todo={todo} running={false} onRun={vi.fn()} onResolve={vi.fn()}
+        onStartReview={vi.fn()} onSetItemChecked={vi.fn()} />
+    </TodoDispatchProvider>);
+    const panel = await openPicker();
+    expect(within(panel).queryByRole("img", { name: "Daybreak Red" })).toBeNull();
+    expect(api.listBackends).toHaveBeenCalledWith({ federationTarget: { scope: "local" } });
+  });
+
   it("uses one owner catalog for a remote card's chip and provenance", async () => {
     const federationTarget = { scope: "remote" as const, instanceId: "owner" };
     const todo = { ...base, federationTarget, dispatchDefaults: {

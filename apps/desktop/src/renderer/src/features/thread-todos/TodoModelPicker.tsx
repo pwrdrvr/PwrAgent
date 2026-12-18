@@ -179,6 +179,7 @@ export function TodoModelPicker(props: MachinePickerProps) {
         value: selection.settings.model ?? "",
         label: model?.label ?? selection.settings.model ?? "Default model",
         kind: backend?.kind,
+        showCyberAvailability: backend?.kind === "codex",
         models,
         emptyOptions: [{ value: "", label: "Default model" }],
         disabled: models.length === 0,
