@@ -11,7 +11,8 @@ import { commands, queries, PeerRole, type Dispatch, type DomainRead } from "@pw
 import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import { attachSqliteWriteMetrics, measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
-import { createDesktopDomainAdapter, type DesktopDomainOptions } from "../federation/pwf3-desktop-domain-adapter";
+import { createDesktopPlatformHandlers, type DesktopPlatformServices } from "../federation/pwf3-desktop-platform-handlers";
+import { createDesktopDomainAdapter, createDesktopDomainDispatcher, type DesktopDomainOptions } from "../federation/pwf3-desktop-domain-adapter";
 
 const context = { authenticatedOrigin: "viewer", role: PeerRole.client, grants: 8191n };
 const target = { backend: "codex", threadId: "allowed" };
@@ -31,14 +32,17 @@ function profile() {
     if (db.raw.open) db.close();
     rmSync(directory, { recursive: true, force: true });
   });
-  return (options: Partial<DesktopDomainOptions> = {}) => {
+  return (options: Partial<DesktopDomainOptions> = {}, platform?: DesktopPlatformServices) => {
     db?.close();
     db = StateDb.open(file);
     attachSqliteWriteMetrics({ db: db.raw, dbPath: db.raw.name });
-    return createDesktopDomainAdapter({
+    const base = {
       owner: "owner", store: new SqliteCommandReceiptStore(db),
       capabilities: () => FEDERATION_CAPABILITIES, authorize: () => true, ...options,
-    });
+    };
+    return platform
+      ? createDesktopDomainDispatcher({ ...base, ...platform, ...createDesktopPlatformHandlers(platform) })
+      : createDesktopDomainAdapter(base);
   };
 }
 
@@ -329,4 +333,61 @@ it.each([false, true])("keeps a listener after a submit exception only for obser
     expect(await owner.dispatch(request, context)).toMatchObject({ state: "completed", outcome: "cancelled" });
   }
   expect(stop).toHaveBeenCalledOnce();
+});
+
+it("binds the desktop platform behind authorization and deduplicates service calls after reopen", async () => {
+  const open = profile();
+  const name = vi.fn(async () => true);
+  const probe = vi.fn(async () => ({ reachable: true, latencyMs: 2 }));
+  const deps = { host: { name, probe } } as unknown as DesktopPlatformServices;
+  const owner = open({}, deps);
+  const query = { tag: "admin.probe", selector: { owner: "owner" } } as const;
+  const signal = new AbortController().signal;
+  await expect(owner.read(query, { ...context, grants: 0n }, signal)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(probe).not.toHaveBeenCalled();
+  await expect(owner.read(query, context, signal)).resolves.toEqual({ reachable: true, latencyMs: 2 });
+  const request: Dispatch = {
+    tag: "admin.name", owner: "owner", target: query.selector, typedInput: { shortName: "studio" },
+    createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32), requestId: "name",
+  };
+  request.payloadHash = await commandHash(request, encodeCbor);
+  const first = await owner.dispatch(request, context);
+  expect(first).toMatchObject({ state: "completed", outcome: "completed" });
+  expect(name).toHaveBeenCalledWith("studio", expect.objectContaining({
+    authenticatedOrigin: "viewer", workId: expect.any(String),
+  }));
+  const restarted = open({}, deps);
+  expect(await restarted.dispatch(request, context)).toEqual(first);
+  await expect(restarted.dispatch(request, { ...context, grants: 0n })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(name).toHaveBeenCalledOnce();
+  for (const tag of ["outpost.shutdown", "outpost.modelSync", "outpost.update"]) {
+    await expect(restarted.dispatch({ ...request, tag } as Dispatch, context)).rejects.toMatchObject({ code: E.ERR_PROFILE_UNSUPPORTED });
+  }
+});
+
+it("rejects use of a different caller's TCP lease before invoking the stream service", async () => {
+  const tcpOpen = vi.fn(async (_target, input) => ({ state: "completed", outcome: "completed", result: input } as const));
+  const owner = profile()({
+    tcp: {
+      threads: () => [target],
+      services: {
+        list: async () => [{ serviceId: "s", port: 8080 }], lease: async () => ({ leaseId: "lease" }),
+      } as unknown as NonNullable<DesktopDomainOptions["tcp"]>["services"],
+    },
+    writes: { tcpOpen },
+  });
+  const common = { owner: "owner", target: { serviceId: "s" }, createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32) };
+  const lease: Dispatch = { ...common, tag: "tcp.lease", requestId: "lease", typedInput: { port: 8080, requestedExpiry: common.createdAtMs + 5000n } };
+  lease.payloadHash = await commandHash(lease, encodeCbor);
+  const receipt = await owner.dispatch(lease, context);
+  if (receipt.tag !== "tcp.lease" || !receipt.result) throw new Error("Missing lease");
+  const open: Dispatch = {
+    ...common, tag: "tcp.open", requestId: "open",
+    typedInput: { lease: "lease", port: 8080, streamId: 2, expiresAtMs: receipt.result.expiresAtMs },
+  };
+  open.payloadHash = await commandHash(open, encodeCbor);
+  await expect(owner.dispatch(open, { ...context, authenticatedOrigin: "someone" })).resolves.toMatchObject({ outcome: "failed" });
+  expect(tcpOpen).not.toHaveBeenCalled();
+  await expect(owner.dispatch(open, context)).resolves.toMatchObject({ outcome: "completed" });
+  expect(tcpOpen).toHaveBeenCalledOnce();
 });

@@ -322,16 +322,17 @@ function deny(code: E = E.ERR_SCOPE_DENIED): never {
   throw new CommandError(code);
 }
 
-function local({ threadId, backend }: ThreadKey) {
+export function local({ threadId, backend }: ThreadKey) {
   if (!isAppServerBackendKind(backend)) deny(E.ERR_PROFILE_UNSUPPORTED);
   return { threadId, backend };
 }
 
-function revision(value: unknown) {
-  return createHash("sha256").update(JSON.stringify(value)).digest().subarray(0, 16);
+export function revision(value: unknown) {
+  const json = JSON.stringify(value, (_, item) => typeof item === "bigint" ? { integer: String(item) } : item);
+  return createHash("sha256").update(json).digest().subarray(0, 16);
 }
 
-function page<T>(items: T[], { cursor, limit = 200 }: { cursor?: Uint8Array; limit?: number }) {
+export function page<T>(items: T[], { cursor, limit = 200 }: { cursor?: Uint8Array; limit?: number }) {
   const start = cursor?.length === 20 ? Buffer.from(cursor).readUInt32BE() : 0;
   if (cursor && (!start || start >= items.length || !revision(items).equals(cursor.subarray(4)))) deny(E.ERR_CURSOR_EXPIRED);
   const end = start + limit;
@@ -694,6 +695,7 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
     leases.delete(input.lease);
     return completed;
   };
+  return owns;
 }
 
 function bindPty(pty: NonNullable<DesktopDomainOptions["pty"]>, writes: Partial<OwnerCommands>) {
@@ -715,7 +717,8 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   const target = read ? request.selector : request.target;
   const mask = read ? queries[request.tag].mask : commands[request.tag].mask;
   const capability = read ? queryBindings[request.tag][1] : commandBindings[request.tag][1];
-  if (!viewer || viewer === options.owner || (mask & ~context.grants)
+  if (("owner" in request && request.owner !== options.owner)
+    || !viewer || viewer === options.owner || (mask & ~context.grants)
     || ("owner" in target && target.owner !== options.owner)
     || !options.capabilities(viewer).includes(capability) || !options.authorize(context, request)) deny();
 }
@@ -743,6 +746,31 @@ function bindNavigation(nav: NonNullable<DesktopDomainOptions["navigation"]>, wr
     const result = await nav.setLocalThreadSettled({ ...local(thread), settled: enabled });
     return result.refusal ? failed : completed;
   };
+}
+
+// The cutover composition requires all desktop services. Partial profiles
+// continue to use createDesktopDomainAdapter, which rejects unavailable work
+// before it can acquire a durable receipt.
+export type DesktopServices = Required<Pick<DesktopDomainOptions,
+  "registry" | "navigation" | "admin" | "recents" | "messagingPlatforms" | "factoryProjects"
+  | "inventory" | "projects" | "tcp" | "pty" | "input">>;
+
+export type PlatformReads = Omit<OwnerQueries,
+  "directoryRoots" | "threadBackends" | "threadAdmission" | "turnActive" | "mcpThreadConnections" | "mcpDescribe"
+  | "mcpServers" | "adminApplications" | "adminLoad" | "modelRecents" | "messagingPlatforms" | "factoryProjects"
+  | "gitStatus" | "gitWorkingState" | "gitPullRequests" | "tcpServices">;
+export type PlatformWrites = Omit<OwnerCommands,
+  "threadCreate" | "threadFork" | "threadRename" | "threadLock" | "threadTokenMiser" | "threadJobMonitor"
+  | "threadModel" | "mcpConfigure" | "environmentRun" | "environmentSet" | "turnInterrupt" | "turnStart"
+  | "turnQueue" | "turnSteer" | "modelRecord" | "threadSeen" | "directoryPin" | "threadSnooze" | "threadSettle"
+  | "gitClone" | "gitCancelClone" | "tcpLease" | "tcpRenew" | "tcpRelease" | "ptyResize" | "ptyClose"
+  | "outpostModelSync" | "outpostUpdate" | "outpostShutdown">;
+
+export function createDesktopDomainDispatcher(options: DesktopDomainOptions & DesktopServices & {
+  reads: PlatformReads;
+  writes: PlatformWrites;
+}) {
+  return createDesktopDomainAdapter(options);
 }
 
 export function createDesktopDomainAdapter(options: DesktopDomainOptions): DomainDispatcher {
@@ -788,7 +816,7 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
   }
   if (options.inventory) bindGit(options, reads);
   if (options.projects) bindProjects(options.projects, reads, writes);
-  if (options.tcp) bindTcp(options.tcp, reads, writes);
+  const ownsLease = options.tcp && bindTcp(options.tcp, reads, writes);
   if (options.pty) bindPty(options.pty, writes);
   Object.assign(reads, options.reads);
   Object.assign(writes, options.writes);
@@ -827,6 +855,12 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
           check(options, context, command);
         } catch {
           return Promise.resolve(failed);
+        }
+        if (command.tag === "tcp.open" || command.tag === "tcp.close" || command.tag === "tcp.remove") {
+          const { serviceId } = command.target;
+          if (!ownsLease?.(context.authenticatedOrigin, serviceId, { serviceId, ...command.typedInput })) {
+            return Promise.resolve(failed);
+          }
         }
         // Only widen at the correlated table lookup, as in DomainDispatcher.
         const handle = commandHandlers[command.tag] as (services: OwnerCommands, input: Dispatch,

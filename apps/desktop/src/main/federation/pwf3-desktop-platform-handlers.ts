@@ -1,0 +1,750 @@
+import { basename, join, relative, sep } from "node:path";
+import { CommandError, type CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
+import type { CallMcpAppToolRequest, ReadMcpAppRequest } from "@pwragent/shared/contracts/agent";
+import { mcpConnectionsForPeer, type McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
+import type { NavigationLaunchpadAgent } from "@pwragent/shared/contracts/navigation";
+import type { AppServerListSkillsResponse } from "@pwragent/shared/contracts/normalized-app-server";
+import type { ListOperatorRequestsResponse } from "@pwragent/shared/contracts/operator-requests";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import type { commands, queries, ReplayCursor, ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import type { Infer } from "@pwragent/shared/contracts/pwf3-schema";
+import type { AgentNotificationsSnapshot } from "@pwragent/shared/contracts/scheduled-thread-actions";
+import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import type { ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
+import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import type { OwnerContext, QueryResult } from "../app-server/pwf3-domain-dispatch";
+import { local, page, revision, type DesktopServices, type PlatformReads, type PlatformWrites } from "./pwf3-desktop-domain-adapter";
+import type { FederationPtyService } from "./federation-pty-service";
+
+type Thread = ReturnType<typeof local>;
+type Read = OwnerContext & { signal: AbortSignal };
+type Write = OwnerContext & CommandWork;
+type Selector<K extends keyof typeof queries> = Infer<(typeof queries)[K]["selector"]>;
+type Input<K extends keyof typeof commands> = Infer<(typeof commands)[K]["input"]>;
+type Result<K extends keyof typeof commands> = Infer<(typeof commands)[K]["result"]>;
+type Pull = Selector<"git.preflight">;
+type Scope = Selector<"todo.review">;
+type FileEntry = { path: string; size: number | bigint };
+type Status = { id: string; status: string; version: string | number };
+type Policy = { enabled: boolean; version: string | number };
+type Allocation = Result<"checkout.request">;
+type Session = Result<"pty.open">;
+type Usage = Pick<ThreadUsageLineRecord, "inputTokens" | "outputTokens" | "totalCostMicros">;
+type Change<T> = (request: T, caller: Write) => Promise<boolean>;
+type ThreadChange<K extends keyof typeof commands> = Change<Thread & Input<K>>;
+type ProjectChange<K extends keyof typeof commands> = Change<{ projectKey: string } & Input<K>>;
+type BranchChange<K extends keyof typeof commands> = Change<{ dirId: string } & Input<K>>;
+type TodoChange<K extends keyof typeof commands> = Change<{ scope: Scope } & Input<K>>;
+type RunChange<K extends keyof typeof commands> = Change<{ runId: string } & Input<K>>;
+type Destination = Selector<"messaging.binding">;
+type List<T> = Promise<readonly T[]>;
+type Pr = QueryResult<"git.forge">["items"][number];
+type Item = QueryResult<"research.readItem">;
+type Lifecycle = QueryResult<"admin.update">;
+
+// Owner ports, grouped by the service holding the authority. A mutation
+// returns false only for a confirmed refusal. A lost acknowledgement throws
+// and CommandReceipts records uncertainty. Never send a wire envelope to a
+// service or attach a requester's signal to admitted work.
+export interface DesktopPlatformServices extends DesktopServices {
+  registry: DesktopServices["registry"] & Pick<DesktopBackendRegistry,
+    "analyzeThreadToolHistory" | "inspectTokenMiserOutput" | "accessAgentMemorySettings" | "setThreadAgent"
+    | "readMcpApp" | "callMcpAppTool" | "previewThreadRewind" | "rewindThread" | "undoThreadRewind"
+    | "getQueuedTurnsForThread" | "updateQueuedTurnInput" | "cancelQueuedTurnWithDisposition"
+    | "releaseQueuedTurnWithDisposition" | "moveQueuedTurn" | "setQueuedTurnPaused" | "stopSubAgent"
+    | "setThreadCheckoutHibernation" | "stopCodexEnvironmentAction">;
+  files: {
+    listSkills(thread: Thread, caller: Read): Promise<AppServerListSkillsResponse>;
+    recent(thread: Thread, caller: Read): List<FileEntry>;
+    browse(thread: Thread, path: string, caller: Read): List<FileEntry>;
+    record: ThreadChange<"files.record">;
+    size(thread: Thread, path: string, caller: Read): Promise<number>;
+  };
+  usage: {
+    activity(thread: Thread, caller: Read): List<Usage>;
+    pricing(thread: Thread, caller: Read): Promise<Usage>;
+    analysis(thread: Thread, caller: Read): Promise<Usage>;
+  };
+  mcp: {
+    listConnections(): Promise<McpConnectionStatus[]>;
+    // App bindings are minted for a specific viewer and invocation.
+    resolve(viewer: string, appId: string): ReadMcpAppRequest | undefined;
+    reload(caller: Write): Promise<boolean>;
+  };
+  workspace: {
+    launchpad(dirId: string, caller: Read): Promise<{ command: string; path: string }>;
+    remove: BranchChange<"directory.remove">;
+    archive: BranchChange<"directory.archive">;
+    seen: BranchChange<"directory.seen">;
+    settle: BranchChange<"directory.settle">;
+    ensure(dirId: string, caller: Write): Promise<boolean>;
+    attach: ThreadChange<"directory.attach">;
+    detach: ThreadChange<"directory.detach">;
+    materialize: BranchChange<"launchpad.materialize">;
+    manage: BranchChange<"launchpad.manage">;
+    available(dirId: string, caller: Read): Promise<boolean>;
+  };
+  placement: {
+    releaseAttention(lease: string, caller: Write): Promise<boolean>;
+    archive: ThreadChange<"thread.archive">;
+    restore: ThreadChange<"thread.restore">;
+    undoArchive: ThreadChange<"thread.undoArchive">;
+    react: ThreadChange<"thread.reaction">;
+    pin: Change<Thread & { pinned: boolean }>;
+    undo: ThreadChange<"thread.undoPlacement">;
+    reorderThreads: ProjectChange<"thread.reorderPins">;
+    reorderDirectories: Change<Input<"directory.reorderPins">>;
+    mount: ThreadChange<"thread.mount">;
+    parent: ThreadChange<"thread.parent">;
+    order: ThreadChange<"thread.order">;
+    collapse: ThreadChange<"thread.collapse">;
+  };
+  turns: {
+    // Use the exact revision advertised by the owner's queue projection.
+    queueRevision(thread: Thread, entry: string): Uint8Array | undefined;
+    latestTurnId(thread: Thread): string | undefined;
+    messageId(thread: Thread, turnId: string): Promise<string | undefined>;
+    restart: ThreadChange<"turn.restart">;
+    recover: ThreadChange<"turn.recover">;
+    review: ThreadChange<"review.start">;
+    reviewPr: ThreadChange<"review.pr">;
+    extendedReview: ThreadChange<"review.extended">;
+    messagingReview: ThreadChange<"review.messaging">;
+    control: ThreadChange<"turn.control">;
+    dismissFailed: ThreadChange<"agent.dismissFailed">;
+    compact: ThreadChange<"thread.compact">;
+    schedule(request: Thread & Input<"schedule.upsert">, caller: Write): Promise<string | undefined>;
+    cancel: ThreadChange<"schedule.cancel">;
+    run: ThreadChange<"schedule.run">;
+    execution: ThreadChange<"execution.set">;
+    queueExecution: ThreadChange<"execution.queue">;
+    cancelExecution: ThreadChange<"execution.cancel">;
+    option: ThreadChange<"runtime.option">;
+    agent(agentId: string, caller: Write): NavigationLaunchpadAgent | undefined;
+    decide: ThreadChange<"approval.decide">;
+    guardian: ThreadChange<"approval.guardian">;
+    continueEnvironment: ThreadChange<"environment.continue">;
+    acknowledgeEnvironment: ThreadChange<"environment.acknowledge">;
+    dependency: ThreadChange<"dependency.write">;
+  };
+  git: {
+    pulls(projectKey: string, caller: Read): List<Pr>;
+    preflight(pull: Pull, caller: Read): Promise<QueryResult<"git.preflight">>;
+    heldWakes(projectKey: string, caller: Read): List<Status>;
+    drift(dirId: string, caller: Read): Promise<QueryResult<"git.drift">>;
+    plan(dirId: string, caller: Read): List<FileEntry>;
+    commits(dirId: string, caller: Read): List<QueryResult<"git.commits">["items"][number]>;
+    diff(dirId: string, base: string, head: string, caller: Read): List<{ path: string; patch: string }>;
+    lock(dirId: string, caller: Read): Promise<{ holder?: Thread; version: string }>;
+    detach: ThreadChange<"git.detach">;
+    autoDispatch: Change<Pull & Input<"git.autoDispatch">>;
+    cancelDispatch: Change<Pull & Input<"git.cancelDispatch">>;
+    dispatch: Change<Pull & Input<"git.dispatch">>;
+    watch: Change<Pull & Input<"git.watch">>;
+    automation: ProjectChange<"git.automation">;
+    resolveWake: ProjectChange<"git.resolveWake">;
+    squashMerge(request: Pull & Input<"git.squashMerge">, caller: Write): Promise<string | undefined>;
+    expectBranch: BranchChange<"git.expectedBranch">;
+    retainDrift: BranchChange<"git.retainDrift">;
+    switchBranch: BranchChange<"git.switch">;
+    draft(request: { dirId: string } & Input<"git.draft">, caller: Write): Promise<string | undefined>;
+    commitPush: BranchChange<"git.commitPush">;
+    handoff: ThreadChange<"git.handoff">;
+    newWorktree: ThreadChange<"git.newWorktree">;
+    recreate: ThreadChange<"git.recreate">;
+    moveMain: ThreadChange<"git.moveMain">;
+    remove: ThreadChange<"git.remove">;
+  };
+  pty: DesktopServices["pty"] & {
+    service: DesktopServices["pty"]["service"] & Pick<FederationPtyService, "snapshot">;
+    sessions(viewer: string): Iterable<Session>;
+    state(viewer: string, session: string, lease: string): QueryResult<"pty.state">;
+    open(input: Input<"pty.open">, caller: Write): Promise<Session>;
+    detach: Change<{ sessionId: string } & Input<"pty.detach">>;
+    reattach: Change<{ sessionId: string } & Input<"pty.reattach">>;
+  };
+  streams: {
+    open(serviceId: string, input: Input<"tcp.open">, caller: Write): Promise<Result<"tcp.open">>;
+    close(serviceId: string, input: Input<"tcp.close">, caller: Write): Promise<boolean>;
+  };
+  todos: {
+    reviews(scope: Scope, caller: Read): List<ThreadReview>;
+    environment(thread: Thread, caller: Read): Promise<Status>;
+    autoFix(thread: Thread, caller: Read): Promise<Policy>;
+    write: TodoChange<"todo.write">;
+    review: TodoChange<"todo.review">;
+    resolve: TodoChange<"todo.resolve">;
+    batch: TodoChange<"todo.batch">;
+    check: TodoChange<"todo.check">;
+    project: TodoChange<"todo.project">;
+    access: TodoChange<"todo.access">;
+    action: TodoChange<"todo.action">;
+    plan: TodoChange<"todo.plan">;
+    disarm: TodoChange<"todo.disarm">;
+    deploy: TodoChange<"todo.deploy">;
+    acknowledge(feedId: string, sequence: bigint, caller: Write): Promise<boolean>;
+  };
+  operator: {
+    requests(thread: Thread, filter: Selector<"operator.requests">["filter"], caller: Read): Promise<ListOperatorRequestsResponse>;
+    reply: ThreadChange<"operator.reply">;
+  };
+  notifications: {
+    snapshot(thread: Thread, caller: Read): Promise<AgentNotificationsSnapshot>;
+    seen: ThreadChange<"notifications.seen">;
+    dismiss: ThreadChange<"notifications.dismiss">;
+    manage: ThreadChange<"notifications.manage">;
+  };
+  handoff: {
+    prepare(thread: Thread, destination: string, caller: Write): Promise<Result<"handoff.prepare">>;
+    send: ThreadChange<"handoff.send">;
+    import(input: Input<"handoff.import">, caller: Write): Promise<Thread>;
+  };
+  messaging: {
+    supportsPdf(destination: Destination, caller: Read): Promise<boolean>;
+    destinations(caller: Read): List<Destination>;
+    binding(destination: Destination, caller: Read): Promise<Status>;
+    deliver: Change<Destination & Input<"messaging.deliver">>;
+    upload: Change<Destination & Input<"messaging.upload">>;
+  };
+  factory: {
+    items(projectKey: string, caller: Read): List<Input<"factory.step">>;
+    pulls(projectKey: string, caller: Read): List<Pr>;
+    policies(projectKey: string, caller: Read): List<Policy>;
+    step: ProjectChange<"factory.step">;
+    openPr: ProjectChange<"factory.pr">;
+    continuation: ThreadChange<"factory.continuation">;
+    autopilot: ProjectChange<"factory.autopilot">;
+    refinery: ProjectChange<"factory.refinery">;
+  };
+  research: {
+    snapshot(runId: string, caller: Read): Promise<{ state: Status; cursor: ReplayCursor }>;
+    changes(runId: string, since: bigint, caller: Read): List<Item>;
+    events(runId: string, caller: Read): List<Status>;
+    search(runId: string, query: string, caller: Read): List<Item>;
+    item(runId: string, itemId: string, caller: Read): Promise<Item>;
+    harnessStatus(runId: string, caller: Read): Promise<Status>;
+    harnessCheck(runId: string, caller: Read): Promise<Policy>;
+    swarms(caller: Read): List<{ id: string; name: string }>;
+    work: RunChange<"research.work">;
+    prepare: RunChange<"research.prepare">;
+    withdraw: RunChange<"research.withdraw">;
+    update: RunChange<"research.update">;
+    start: RunChange<"research.harnessStart">;
+    reconcile: RunChange<"research.harnessReconcile">;
+  };
+  checkout: {
+    discover(caller: Read): List<{ resourceId: string; displayName: string }>;
+    status(allocation: Allocation, caller: Read): Promise<Status>;
+    request(input: Input<"checkout.request">, caller: Write): Promise<Allocation | undefined>;
+    extend(allocation: Allocation, expiry: bigint, caller: Write): Promise<Allocation | undefined>;
+    release(allocation: Allocation, caller: Write): Promise<boolean>;
+    cancel(requestId: string, caller: Write): Promise<boolean>;
+    delegate(allocation: Allocation, peer: string, caller: Write): Promise<Allocation | undefined>;
+  };
+  host: {
+    capture(caller: Read): Promise<Status>;
+    shutdown(caller: Read): Promise<Lifecycle>;
+    update(caller: Read): Promise<Lifecycle>;
+    policy(caller: Read): Promise<Policy>;
+    peers(caller: Read): List<QueryResult<"admin.peers">["items"][number]>;
+    probe(caller: Read): Promise<QueryResult<"admin.probe">>;
+    launch(applicationId: string, caller: Write): Promise<boolean>;
+    trust(projectKey: string, enabled: boolean, caller: Write): Promise<boolean>;
+    icon(icon: string, caller: Write): Promise<boolean>;
+    name(name: string, caller: Write): Promise<boolean>;
+    intake(peerId: string, caller: Write): Promise<boolean>;
+    peerPolicy: Change<Input<"admin.peerPolicy">>;
+    membership: Change<Input<"admin.membership">>;
+  };
+}
+
+function reject(code: E = E.ERR_SCOPE_DENIED): never {
+  throw new CommandError(code);
+}
+
+function same(a: ThreadKey, b: ThreadKey) {
+  return a.backend === b.backend && a.threadId === b.threadId;
+}
+
+function status({ id, status, version }: Status) {
+  return { id, status, revision: revision([id, status, version]) };
+}
+
+function policy({ enabled, version }: Policy) {
+  return { enabled, revision: revision([enabled, version]) };
+}
+
+function file({ path, size }: FileEntry) {
+  return { path, name: basename(path), length: BigInt(size) };
+}
+
+function totals(line: Usage) {
+  return { inputTokens: BigInt(line.inputTokens), outputTokens: BigInt(line.outputTokens), costMicros: BigInt(line.totalCostMicros) };
+}
+
+async function location(d: DesktopPlatformServices, viewer: string, path: string) {
+  const result = await d.projects.handle(viewer, "listRoots", { action: "listRoots" });
+  if (result.action !== "listRoots") reject(E.ERR_INTERNAL);
+  for (const root of result.roots) {
+    const suffix = relative(root, path);
+    const segments = suffix ? suffix.split(sep) : [];
+    if (!segments.includes("..") && join(root, ...segments) === path) return { root, segments };
+  }
+  return reject();
+}
+
+async function memory(d: DesktopPlatformServices, thread: Thread) {
+  const value = await d.registry.accessAgentMemorySettings({ ...thread, operation: { action: "read_index" } });
+  if (!("content" in value)) reject(E.ERR_INTERNAL);
+  return value;
+}
+
+async function terminalSnapshot(d: DesktopPlatformServices, viewer: string, sessionId: string, lease: string, last: bigint) {
+  if (!d.pty.owns(viewer, sessionId, lease)) reject();
+  const result = await d.pty.service.snapshot(viewer, { sessionId });
+  if (!d.pty.owns(viewer, sessionId, lease) || result.sessionId !== sessionId) reject();
+  if (!result.snapshot) reject(E.ERR_RESOURCE_NOT_FOUND);
+  const { cols, rows, seq, data, pendingEscape } = result.snapshot;
+  const outputSeq = BigInt(seq);
+  const screen = Buffer.from(data + (pendingEscape ?? ""));
+  if (screen.length > 131072) reject(E.ERR_ITEM_TOO_LARGE);
+  return { session: { sessionId, lease, columns: cols, rows, outputSeq }, screen, reset: last !== outputSeq };
+}
+
+function readsFor(d: DesktopPlatformServices): PlatformReads {
+  const { registry, files, usage, git, messaging, host, research, factory, todos } = d;
+  return {
+    async directoryBrowse(s, c) {
+      const viewer = c.authenticatedOrigin;
+      const result = await d.projects.handle(viewer, "browse", { action: "browse", location: await location(d, viewer, s.path) });
+      if (result.action !== "browse") reject(E.ERR_INTERNAL);
+      if (result.truncated) reject(E.ERR_ITEM_TOO_LARGE);
+      return page(result.folders.map(name => ({ name, path: join(s.path, name), length: 0n })), s);
+    },
+    directoryLaunchpad: (s, c) => d.workspace.launchpad(s.dirId, c),
+    async threadSkills(s, c) {
+      const result = await files.listSkills(local(s.thread), c);
+      if (result.backend !== s.thread.backend) reject();
+      return page(result.data.flatMap(group => group.skills.map(({ name, path }) => ({ id: path ?? name, name }))), s);
+    },
+    usageActivity: async (s, c) => page((await usage.activity(local(s.thread), c)).map(totals), s),
+    usagePricing: async (t, c) => totals(await usage.pricing(local(t), c)),
+    usageAnalysis: async (t, c) => totals(await usage.analysis(local(t), c)),
+    async outputInspect({ thread, outputId, offset }) {
+      const result = await registry.inspectTokenMiserOutput({ ...local(thread), objectId: outputId, offset, source: "original" });
+      if (!result.available) reject(E.ERR_RESOURCE_NOT_FOUND);
+      return { text: result.text, end: result.nextOffset === undefined };
+    },
+    async toolsHistory(s) {
+      const { accounting } = await registry.analyzeThreadToolHistory(local(s.thread));
+      return page(accounting.summaries.map(row => ({
+        tool: row.toolName, calls: row.invocationCount, tokens: BigInt(row.estimatedOutputTokens),
+      })), s);
+    },
+    async rewindPreview({ thread, turnId }, c) {
+      const t = local(thread);
+      const messageId = await d.turns.messageId(t, turnId) ?? reject(E.ERR_RESOURCE_NOT_FOUND);
+      const result = await registry.previewThreadRewind({ ...t, target: { turnId, messageId } });
+      if (!same(t, result) || result.unavailableReason || result.filesUnavailableReason || !result.files) {
+        reject(E.ERR_PROFILE_UNSUPPORTED);
+      }
+      if (result.files.paths.length > 200) reject(E.ERR_ITEM_TOO_LARGE);
+      const items = [];
+      for (const path of result.files.paths) {
+        c.signal.throwIfAborted();
+        items.push(file({ path, size: await files.size(t, path, c) }));
+      }
+      return { items };
+    },
+    async mcpConnections(s) {
+      return page(mcpConnectionsForPeer(await d.mcp.listConnections()).map(({ id, state }) =>
+        status({ id, status: state, version: state })), s);
+    },
+    async mcpApp({ appId }, c) {
+      const binding = d.mcp.resolve(c.authenticatedOrigin, appId) ?? reject();
+      if (binding.federationTarget) reject();
+      const app = await registry.readMcpApp(binding);
+      if (app.binding !== appId) reject();
+      return { id: app.binding, name: app.tool };
+    },
+    async agentMemory(t) {
+      const index = await memory(d, local(t));
+      return { text: index.content, revision: revision(index.revision) };
+    },
+    filesRecent: async (s, c) => page((await files.recent(local(s.thread), c)).map(file), s),
+    filesBrowse: async (s, c) => page((await files.browse(local(s.thread), s.path, c)).map(file), s),
+    gitForge: async (s, c) => page([...await git.pulls(s.projectKey, c)], s),
+    gitPreflight: (s, c) => git.preflight(s, c),
+    gitHeldWakes: async (s, c) => page((await git.heldWakes(s.projectKey, c)).map(status), s),
+    gitDrift: (s, c) => git.drift(s.dirId, c),
+    async gitPlan(s, c) {
+      const items = (await git.plan(s.dirId, c)).map(file);
+      if (items.length > 200) reject(E.ERR_ITEM_TOO_LARGE);
+      return { items };
+    },
+    gitCommits: async (s, c) => page([...await git.commits(s.dirId, c)], s),
+    gitDiff: async (s, c) => page([...await git.diff(s.dirId, s.base, s.head, c)], s),
+    async gitLock(s, c) {
+      const { holder, version } = await git.lock(s.dirId, c);
+      return { holder, revision: revision(version) };
+    },
+    async ptyState({ sessionId, lease }, { authenticatedOrigin: viewer }) {
+      if (!d.pty.owns(viewer, sessionId, lease)) reject();
+      const result = d.pty.state(viewer, sessionId, lease);
+      if (result.typedState.sessionId !== sessionId) reject();
+      return result;
+    },
+    async ptyList(s, { authenticatedOrigin: viewer }) {
+      return page([...d.pty.sessions(viewer)].filter(item => d.pty.owns(viewer, item.sessionId, item.lease)), s);
+    },
+    ptySnapshot: (s, c) => terminalSnapshot(d, c.authenticatedOrigin, s.sessionId, s.lease, s.lastOutputSeq),
+    messagingPdf: async (s, c) => ({ enabled: await messaging.supportsPdf(s, c) }),
+    messagingDestinations: async (s, c) => page([...await messaging.destinations(c)], s),
+    messagingBinding: async (s, c) => status(await messaging.binding(s, c)),
+    adminWorkspace: async (s, c) => ({ enabled: await d.workspace.available(s.dirId, c) }),
+    adminCapture: async (_, c) => status(await host.capture(c)),
+    adminShutdown: (_, c) => host.shutdown(c),
+    adminUpdate: (_, c) => host.update(c),
+    adminHostPolicy: async (_, c) => policy(await host.policy(c)),
+    adminPeers: async (s, c) => page([...await host.peers(c)], s),
+    adminProbe: (_, c) => host.probe(c),
+    factoryItems: async (s, c) => page((await factory.items(s.projectKey, c)).filter(i => i.projectKey === s.projectKey), s),
+    factoryPrStates: async (s, c) => page([...await factory.pulls(s.projectKey, c)], s),
+    factoryPolicies: async (s, c) => page((await factory.policies(s.projectKey, c)).map(policy), s),
+    async todoReview(scope, c) {
+      const items = (await todos.reviews(scope, c)).filter(r => !r.federationTarget
+        && (scope.kind !== "thread" || same(scope.thread, r))).map(r => ({
+        reviewId: r.id, thread: local(r), status: r.status, revision: revision([r.id, r.updatedAt]),
+      }));
+      if (items.length > 200) reject(E.ERR_ITEM_TOO_LARGE);
+      return { items };
+    },
+    todoEnvironment: async (s, c) => status(await todos.environment(local(s), c)),
+    todoAutoFix: async (s, c) => policy(await todos.autoFix(local(s), c)),
+    async operatorRequests(s, c) {
+      const thread = local(s.thread);
+      const { questions, serverRequests, errors, unavailableInstances } = await d.operator.requests(thread, s.filter, c);
+      if (errors?.length || unavailableInstances?.length) reject(E.ERR_INTERNAL);
+      const items = serverRequests.flatMap(({ backend, federationTarget, notification, createdAt }) => {
+        const { threadId, requestId, prompt } = notification.params;
+        return federationTarget || !same(thread, { backend, threadId }) ? []
+          : [{ requestId, thread, text: prompt ?? notification.method, createdAtMs: BigInt(createdAt) }];
+      });
+      for (const q of questions) {
+        if (q.federationTarget || !same(thread, q)) continue;
+        items.push({ requestId: q.messageId, thread, text: q.questions.map(item => item.title).join("\n"), createdAtMs: BigInt(q.createdAt) });
+      }
+      return page(items, s);
+    },
+    async notificationsSnapshot(s, c) {
+      const thread = local(s.thread);
+      const { unread, scheduled, earlier } = await d.notifications.snapshot(thread, c);
+      const seen = new Set<string>();
+      const items = [];
+      for (const n of [...unread, ...scheduled, ...earlier]) {
+        if (n.federationTarget || !same(thread, n) || seen.has(n.id)) continue;
+        seen.add(n.id);
+        items.push({ requestId: n.id, thread, text: [n.title, n.body].filter(Boolean).join("\n"), createdAtMs: BigInt(n.deliveredAt ?? n.scheduledFor) });
+      }
+      return page(items, s);
+    },
+    async researchSnapshot(s, c) {
+      const { state, cursor } = await research.snapshot(s.runId, c);
+      return { typedState: status(state), snapshot: cursor };
+    },
+    researchChanges: async (s, c) => page((await research.changes(s.runId, s.since, c)).filter(i => i.runId === s.runId), s),
+    researchEvents: async (s, c) => page((await research.events(s.runId, c)).map(status), s),
+    researchSearch: async (s, c) => page((await research.search(s.runId, s.query, c)).filter(i => i.runId === s.runId), s),
+    async researchReadItem(s, c) {
+      const item = await research.item(s.runId, s.itemId, c);
+      if (item.runId !== s.runId || item.itemId !== s.itemId) reject();
+      return item;
+    },
+    researchHarnessStatus: async (s, c) => status(await research.harnessStatus(s.runId, c)),
+    researchHarnessCheck: async (s, c) => policy(await research.harnessCheck(s.runId, c)),
+    researchListMathosSwarms: async (s, c) => page([...await research.swarms(c)], s),
+    checkoutDiscovery: async (s, c) => page((await d.checkout.discover(c)).map(r => ({ id: r.resourceId, name: r.displayName })), s),
+    checkoutStatus: async (s, c) => status(await d.checkout.status(s, c)),
+  };
+}
+
+const completed = { state: "completed", outcome: "completed" } as const;
+const failed = { state: "completed", outcome: "failed" } as const;
+async function confirm(result: Promise<boolean>) {
+  return await result ? completed : failed;
+}
+
+function writesFor(d: DesktopPlatformServices): PlatformWrites {
+  const { registry, workspace, placement, turns, git, pty, todos, factory, research, checkout, host } = d;
+  function queued(t: ThreadKey, input: Input<"queue.cancel">) {
+    const thread = local(t);
+    const version = turns.queueRevision(thread, input.queueEntryId);
+    if (!version || !Buffer.from(version).equals(input.expectedRevision)) return;
+    const rows = registry.getQueuedTurnsForThread(thread);
+    if (rows.some(row => row.queueEntryId === input.queueEntryId)) return rows;
+  }
+  return {
+    async directoryRegister(_, { path, name }, { authenticatedOrigin: viewer }) {
+      // RemoteProjectService derives the label from the selected folder.
+      if (name !== basename(path)) return failed;
+      const result = await d.projects.handle(viewer, "register", { action: "register", location: await location(d, viewer, path) });
+      return result.action === "register" ? { ...completed, result: { dirId: result.project.directoryKey } } : failed;
+    },
+    directoryRemove: (t, i, c, w) => confirm(workspace.remove({ ...t, ...i }, { ...c, ...w })),
+    directoryArchive: (t, i, c, w) => confirm(workspace.archive({ ...t, ...i }, { ...c, ...w })),
+    directorySeen: (t, i, c, w) => confirm(workspace.seen({ ...t, ...i }, { ...c, ...w })),
+    attentionRelease: (_, i, c, w) => confirm(placement.releaseAttention(i.lease, { ...c, ...w })),
+    threadArchive: (t, i, c, w) => confirm(placement.archive({ ...local(t), ...i }, { ...c, ...w })),
+    threadRestore: (t, i, c, w) => confirm(placement.restore({ ...local(t), ...i }, { ...c, ...w })),
+    threadUndoArchive: (t, i, c, w) => confirm(placement.undoArchive({ ...local(t), ...i }, { ...c, ...w })),
+    threadReaction: (t, i, c, w) => confirm(placement.react({ ...local(t), ...i }, { ...c, ...w })),
+    async threadHibernate(t, { enabled }) {
+      const response = await registry.setThreadCheckoutHibernation({ ...local(t), keepAwake: !enabled });
+      return response.keepAwake === !enabled ? completed : failed;
+    },
+    threadPin: (t, i, c, w) => confirm(placement.pin({ ...local(t), pinned: i.enabled }, { ...c, ...w })),
+    directorySettle: (t, i, c, w) => confirm(workspace.settle({ ...t, ...i }, { ...c, ...w })),
+    threadUndoPlacement: (t, i, c, w) => confirm(placement.undo({ ...local(t), ...i }, { ...c, ...w })),
+    threadReorderPins: (t, i, c, w) => confirm(placement.reorderThreads({ projectKey: t.projectKey, ...i }, { ...c, ...w })),
+    directoryReorderPins: (_, i, c, w) => confirm(placement.reorderDirectories(i, { ...c, ...w })),
+    threadMount: (t, i, c, w) => confirm(placement.mount({ ...local(t), ...i }, { ...c, ...w })),
+    threadParent: (t, i, c, w) => confirm(placement.parent({ ...local(t), ...i }, { ...c, ...w })),
+    threadOrder: (t, i, c, w) => confirm(placement.order({ ...local(t), ...i }, { ...c, ...w })),
+    threadCollapse: (t, i, c, w) => confirm(placement.collapse({ ...local(t), ...i }, { ...c, ...w })),
+    turnRestart: (t, i, c, w) => confirm(turns.restart({ ...local(t), ...i }, { ...c, ...w })),
+    async queueEdit(t, i, c) {
+      if (!queued(t, i)) return failed;
+      const items = i.resources?.length ? await d.input(c, t, i.input, i.resources) : [{ type: "text" as const, text: i.input }];
+      if (!queued(t, i)) return failed;
+      registry.updateQueuedTurnInput(i.queueEntryId, items);
+      return completed;
+    },
+    async queueCancel(t, i) {
+      return queued(t, i) && registry.cancelQueuedTurnWithDisposition(i.queueEntryId).cancelled ? completed : failed;
+    },
+    async queueRelease(t, i) {
+      if (!queued(t, i)) return failed;
+      return (await registry.releaseQueuedTurnWithDisposition(i.queueEntryId)).disposition === "started" ? completed : failed;
+    },
+    async queueReorder(t, i) {
+      const rows = queued(t, i);
+      if (!rows || i.position >= rows.length) return failed;
+      const before = rows.filter(row => row.queueEntryId !== i.queueEntryId)[i.position];
+      const { disposition } = await registry.moveQueuedTurn({ queueEntryId: i.queueEntryId, beforeQueueEntryId: before?.queueEntryId });
+      return disposition === "moved" || disposition === "unchanged" ? completed : failed;
+    },
+    async queuePause(t, i) {
+      if (!queued(t, i)) return failed;
+      const result = await registry.setQueuedTurnPaused({ queueEntryId: i.queueEntryId, paused: i.paused });
+      return result.disposition === "updated" || result.disposition === "unchanged" ? completed : failed;
+    },
+    turnRecover: (t, i, c, w) => confirm(turns.recover({ ...local(t), ...i }, { ...c, ...w })),
+    reviewStart: (t, i, c, w) => confirm(turns.review({ ...local(t), ...i }, { ...c, ...w })),
+    reviewPr: (t, i, c, w) => confirm(turns.reviewPr({ ...local(t), ...i }, { ...c, ...w })),
+    reviewExtended: (t, i, c, w) => confirm(turns.extendedReview({ ...local(t), ...i }, { ...c, ...w })),
+    reviewMessaging: (t, i, c, w) => confirm(turns.messagingReview({ ...local(t), ...i }, { ...c, ...w })),
+    turnControl: (t, i, c, w) => confirm(turns.control({ ...local(t), ...i }, { ...c, ...w })),
+    async agentStop(t, i) {
+      const thread = local(t);
+      if (registry.getActiveTurnForThread(thread)?.turnId !== i.expectedTurnId) return failed;
+      await registry.stopSubAgent({ ...thread, monitorId: i.agentId });
+      return completed;
+    },
+    agentDismissFailed: (t, i, c, w) => confirm(turns.dismissFailed({ ...local(t), ...i }, { ...c, ...w })),
+    threadCompact: (t, i, c, w) => confirm(turns.compact({ ...local(t), ...i }, { ...c, ...w })),
+    async threadRewind(t, { toTurnId, expectedTurnId }) {
+      const thread = local(t);
+      const messageId = await turns.messageId(thread, toTurnId);
+      if (!messageId || turns.latestTurnId(thread) !== expectedTurnId) return failed;
+      await registry.rewindThread({ ...thread, target: { messageId, turnId: toTurnId }, mode: "conversation" });
+      return completed;
+    },
+    async threadUndoRewind(t, { requestId }) {
+      await registry.undoThreadRewind({ ...local(t), rewindId: requestId });
+      return completed;
+    },
+    async scheduleUpsert(t, i, c, w) {
+      const actionId = await turns.schedule({ ...local(t), ...i }, { ...c, ...w });
+      return actionId ? { ...completed, result: { actionId } } : failed;
+    },
+    scheduleCancel: (t, i, c, w) => confirm(turns.cancel({ ...local(t), ...i }, { ...c, ...w })),
+    scheduleRun: (t, i, c, w) => confirm(turns.run({ ...local(t), ...i }, { ...c, ...w })),
+    executionSet: (t, i, c, w) => confirm(turns.execution({ ...local(t), ...i }, { ...c, ...w })),
+    executionQueue: (t, i, c, w) => confirm(turns.queueExecution({ ...local(t), ...i }, { ...c, ...w })),
+    executionCancel: (t, i, c, w) => confirm(turns.cancelExecution({ ...local(t), ...i }, { ...c, ...w })),
+    runtimeOption: (t, i, c, w) => confirm(turns.option({ ...local(t), ...i }, { ...c, ...w })),
+    async threadAgent(t, i, c, w) {
+      const agent = turns.agent(i.agentId, { ...c, ...w });
+      if (!agent) return failed;
+      await registry.setThreadAgent({ ...local(t), agent });
+      return completed;
+    },
+    async agentWriteMemory(t, i) {
+      const thread = local(t);
+      const current = await memory(d, thread);
+      if (!revision(current.revision).equals(i.revision)) return failed;
+      await registry.accessAgentMemorySettings({
+        ...thread, operation: { action: "write_index", content: i.text, revision: current.revision },
+      });
+      return completed;
+    },
+    async mcpCall(t, i, c) {
+      const app = d.mcp.resolve(c.authenticatedOrigin, i.appId);
+      if (!app || !same(t, app) || app.turnId !== i.expectedTurnId || app.federationTarget) return failed;
+      const args = Object.fromEntries(i.arguments.map(({ name, value }) => [name, value]));
+      if (Object.keys(args).length !== i.arguments.length) return failed;
+      const request: CallMcpAppToolRequest = { ...app, binding: i.appId, tool: i.tool, arguments: args };
+      await registry.callMcpAppTool(request);
+      return completed;
+    },
+    approvalDecide: (t, i, c, w) => confirm(turns.decide({ ...local(t), ...i }, { ...c, ...w })),
+    approvalGuardian: (t, i, c, w) => confirm(turns.guardian({ ...local(t), ...i }, { ...c, ...w })),
+    environmentContinue: (t, i, c, w) => confirm(turns.continueEnvironment({ ...local(t), ...i }, { ...c, ...w })),
+    environmentAcknowledge: (t, i, c, w) => confirm(turns.acknowledgeEnvironment({ ...local(t), ...i }, { ...c, ...w })),
+    async environmentStop(t, i) {
+      await registry.stopCodexEnvironmentAction({ ...local(t), runId: i.actionId, mode: "stop" });
+      return completed;
+    },
+    launchpadEnsure: (t, _, c, w) => confirm(workspace.ensure(t.dirId, { ...c, ...w })),
+    directoryAttach: (t, i, c, w) => confirm(workspace.attach({ ...local(t), ...i }, { ...c, ...w })),
+    directoryDetach: (t, i, c, w) => confirm(workspace.detach({ ...local(t), ...i }, { ...c, ...w })),
+    launchpadMaterialize: (t, i, c, w) => confirm(workspace.materialize({ ...t, ...i }, { ...c, ...w })),
+    launchpadManage: (t, i, c, w) => confirm(workspace.manage({ ...t, ...i }, { ...c, ...w })),
+    filesRecord: (t, i, c, w) => confirm(d.files.record({ ...local(t), ...i }, { ...c, ...w })),
+    gitDetach: (t, i, c, w) => confirm(git.detach({ ...local(t), ...i }, { ...c, ...w })),
+    gitAutoDispatch: (t, i, c, w) => confirm(git.autoDispatch({ ...t, ...i }, { ...c, ...w })),
+    gitCancelDispatch: (t, i, c, w) => confirm(git.cancelDispatch({ ...t, ...i }, { ...c, ...w })),
+    gitDispatch: (t, i, c, w) => confirm(git.dispatch({ ...t, ...i }, { ...c, ...w })),
+    gitWatch: (t, i, c, w) => confirm(git.watch({ ...t, ...i }, { ...c, ...w })),
+    gitAutomation: (t, i, c, w) => confirm(git.automation({ projectKey: t.projectKey, ...i }, { ...c, ...w })),
+    gitResolveWake: (t, i, c, w) => confirm(git.resolveWake({ projectKey: t.projectKey, ...i }, { ...c, ...w })),
+    async gitSquashMerge(t, i, c, w) {
+      const sha = await git.squashMerge({ ...t, ...i }, { ...c, ...w });
+      return sha ? { ...completed, result: { sha } } : failed;
+    },
+    gitExpectedBranch: (t, i, c, w) => confirm(git.expectBranch({ ...t, ...i }, { ...c, ...w })),
+    gitRetainDrift: (t, i, c, w) => confirm(git.retainDrift({ ...t, ...i }, { ...c, ...w })),
+    gitSwitch: (t, i, c, w) => confirm(git.switchBranch({ ...t, ...i }, { ...c, ...w })),
+    async gitDraft(t, i, c, w) {
+      const message = await git.draft({ ...t, ...i }, { ...c, ...w });
+      return message === undefined ? failed : { ...completed, result: { message } };
+    },
+    gitCommitPush: (t, i, c, w) => confirm(git.commitPush({ ...t, ...i }, { ...c, ...w })),
+    gitHandoff: (t, i, c, w) => confirm(git.handoff({ ...local(t), ...i }, { ...c, ...w })),
+    gitNewWorktree: (t, i, c, w) => confirm(git.newWorktree({ ...local(t), ...i }, { ...c, ...w })),
+    gitRecreate: (t, i, c, w) => confirm(git.recreate({ ...local(t), ...i }, { ...c, ...w })),
+    gitMoveMain: (t, i, c, w) => confirm(git.moveMain({ ...local(t), ...i }, { ...c, ...w })),
+    gitRemove: (t, i, c, w) => confirm(git.remove({ ...local(t), ...i }, { ...c, ...w })),
+    async ptyOpen(_, i, c, w) {
+      const result = await pty.open(i, { ...c, ...w });
+      return pty.owns(c.authenticatedOrigin, result.sessionId, result.lease) ? { ...completed, result } : failed;
+    },
+    async ptyDetach(t, i, c, w) {
+      if (!pty.owns(c.authenticatedOrigin, t.sessionId, i.lease, i.streamId)) return failed;
+      return confirm(pty.detach({ ...t, ...i }, { ...c, ...w }));
+    },
+    async ptyReattach(t, i, c, w) {
+      const viewer = c.authenticatedOrigin;
+      if (!pty.owns(viewer, t.sessionId, i.lease) || !await pty.reattach({ ...t, ...i }, { ...c, ...w })) return failed;
+      return { ...completed, result: await terminalSnapshot(d, viewer, t.sessionId, i.lease, i.lastOutputSeq) };
+    },
+    async tcpOpen(t, i, c, w) {
+      const result = await d.streams.open(t.serviceId, i, { ...c, ...w });
+      return { ...completed, result };
+    },
+    tcpClose: (t, i, c, w) => confirm(d.streams.close(t.serviceId, i, { ...c, ...w })),
+    async tcpRemove(t, i, c) {
+      if (i.serviceId !== t.serviceId) return failed;
+      for (const key of d.tcp.threads(c.authenticatedOrigin)) {
+        const thread = local(key);
+        const services = await d.tcp.services.list(thread);
+        if (services.some(service => service.serviceId === i.serviceId && service.port === i.port)) {
+          d.tcp.services.remove(thread, i.serviceId);
+          return completed;
+        }
+      }
+      return failed;
+    },
+    dependencyWrite: (t, i, c, w) => confirm(turns.dependency({ ...local(t), ...i }, { ...c, ...w })),
+    todoWrite: (scope, i, c, w) => confirm(todos.write({ scope, ...i }, { ...c, ...w })),
+    async todoReview(scope, i, c, w) {
+      if (scope.kind === "thread" && !same(scope.thread, i.thread)) return failed;
+      return confirm(todos.review({ scope, ...i }, { ...c, ...w }));
+    },
+    todoResolve: (scope, i, c, w) => confirm(todos.resolve({ scope, ...i }, { ...c, ...w })),
+    todoBatch: (scope, i, c, w) => confirm(todos.batch({ scope, ...i }, { ...c, ...w })),
+    todoCheck: (scope, i, c, w) => confirm(todos.check({ scope, ...i }, { ...c, ...w })),
+    todoProject: (scope, i, c, w) => confirm(todos.project({ scope, ...i }, { ...c, ...w })),
+    todoAccess: (scope, i, c, w) => confirm(todos.access({ scope, ...i }, { ...c, ...w })),
+    todoAction: (scope, i, c, w) => confirm(todos.action({ scope, ...i }, { ...c, ...w })),
+    todoPlan: (scope, i, c, w) => confirm(todos.plan({ scope, ...i }, { ...c, ...w })),
+    todoDisarm: (scope, i, c, w) => confirm(todos.disarm({ scope, ...i }, { ...c, ...w })),
+    todoDeploy: (scope, i, c, w) => confirm(todos.deploy({ scope, ...i }, { ...c, ...w })),
+    todoAck: (t, i, c, w) => confirm(todos.acknowledge(t.feedId, i.seq, { ...c, ...w })),
+    operatorReply: (t, i, c, w) => confirm(d.operator.reply({ ...local(t), ...i }, { ...c, ...w })),
+    notificationsSeen: (t, i, c, w) => confirm(d.notifications.seen({ ...local(t), ...i }, { ...c, ...w })),
+    notificationsDismiss: (t, i, c, w) => confirm(d.notifications.dismiss({ ...local(t), ...i }, { ...c, ...w })),
+    notificationsManage: (t, i, c, w) => confirm(d.notifications.manage({ ...local(t), ...i }, { ...c, ...w })),
+    handoffPrepare: async (t, i, c, w) => ({ ...completed, result: await d.handoff.prepare(local(t), i.destination, { ...c, ...w }) }),
+    handoffSend: (t, i, c, w) => confirm(d.handoff.send({ ...local(t), ...i }, { ...c, ...w })),
+    handoffImport: async (_, i, c, w) => ({ ...completed, result: await d.handoff.import(i, { ...c, ...w }) }),
+    messagingDeliver: (t, i, c, w) => confirm(d.messaging.deliver({ ...t, ...i }, { ...c, ...w })),
+    messagingUpload: (t, i, c, w) => confirm(d.messaging.upload({ ...t, ...i }, { ...c, ...w })),
+    async factoryStep(t, i, c, w) {
+      if (i.projectKey !== t.projectKey) return failed;
+      return confirm(factory.step(i, { ...c, ...w }));
+    },
+    async factoryPr(t, i, c, w) {
+      if (i.factory.projectKey !== t.projectKey) return failed;
+      return confirm(factory.openPr({ projectKey: t.projectKey, ...i }, { ...c, ...w }));
+    },
+    factoryContinuation: (t, i, c, w) => confirm(factory.continuation({ ...local(t), ...i }, { ...c, ...w })),
+    factoryAutopilot: (t, i, c, w) => confirm(factory.autopilot({ projectKey: t.projectKey, ...i }, { ...c, ...w })),
+    async factoryRefinery(t, i, c, w) {
+      if (i.factory.projectKey !== t.projectKey) return failed;
+      return confirm(factory.refinery({ projectKey: t.projectKey, ...i }, { ...c, ...w }));
+    },
+    async researchWork(t, i, c, w) {
+      return t.runId === i.runId ? confirm(research.work(i, { ...c, ...w })) : failed;
+    },
+    researchPrepare: (t, i, c, w) => confirm(research.prepare({ ...t, ...i }, { ...c, ...w })),
+    async researchWithdraw(t, i, c, w) {
+      return t.runId === i.runId ? confirm(research.withdraw(i, { ...c, ...w })) : failed;
+    },
+    async researchUpdate(t, i, c, w) {
+      return t.runId === i.runId ? confirm(research.update(i, { ...c, ...w })) : failed;
+    },
+    researchHarnessStart: (t, i, c, w) => confirm(research.start({ ...t, ...i }, { ...c, ...w })),
+    async researchHarnessReconcile(t, i, c, w) {
+      return t.runId === i.runId ? confirm(research.reconcile(i, { ...c, ...w })) : failed;
+    },
+    async checkoutRequest(_, i, c, w) {
+      const result = await checkout.request(i, { ...c, ...w });
+      return result ? { ...completed, result } : failed;
+    },
+    async checkoutExtend(t, i, c, w) {
+      const result = await checkout.extend(t, i.expiry, { ...c, ...w });
+      return result ? { ...completed, result } : failed;
+    },
+    checkoutRelease: (t, _, c, w) => confirm(checkout.release(t, { ...c, ...w })),
+    checkoutCancel: (_, i, c, w) => confirm(checkout.cancel(i.requestId, { ...c, ...w })),
+    async checkoutDelegate(t, i, c, w) {
+      const result = await checkout.delegate(t, i.delegate, { ...c, ...w });
+      return result ? { ...completed, result } : failed;
+    },
+    adminReloadMcp: (_, __, c, w) => confirm(d.mcp.reload({ ...c, ...w })),
+    adminLaunch: (_, i, c, w) => confirm(host.launch(i.applicationId, { ...c, ...w })),
+    adminTrust: (t, i, c, w) => confirm(host.trust(t.projectKey, i.enabled, { ...c, ...w })),
+    adminIcon: (_, i, c, w) => confirm(host.icon(i.icon, { ...c, ...w })),
+    adminName: (_, i, c, w) => confirm(host.name(i.shortName, { ...c, ...w })),
+    adminIntake: (_, i, c, w) => confirm(host.intake(i.peerId, { ...c, ...w })),
+    adminPeerPolicy: (_, i, c, w) => confirm(host.peerPolicy(i, { ...c, ...w })),
+    adminMembership: (_, i, c, w) => confirm(host.membership(i, { ...c, ...w })),
+  };
+}
+
+// Outpost self-management has no desktop implementation. Leaving those
+// three operations unbound makes dispatch reject them before admission.
+export function createDesktopPlatformHandlers(deps: DesktopPlatformServices) {
+  return { reads: readsFor(deps), writes: writesFor(deps) };
+}
