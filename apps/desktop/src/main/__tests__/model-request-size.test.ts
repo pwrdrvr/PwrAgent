@@ -468,6 +468,7 @@ type BenchmarkOptions = {
     ownerCwd: string;
     workspaces: Record<string, string | undefined>;
     launchRows: string[];
+    signal: AbortSignal;
   };
   comparison?: Comparison;
   extraAcpExecutable?: string;
@@ -1225,6 +1226,28 @@ describe("workspace benchmark Git configuration", () => {
   });
 });
 
+// The desktop can fall back to a worker after two seconds. This fixture must
+// exercise verified plain launches, so give the real probe the test's deadline.
+function pinnedAntigravityProbe(
+  signal: AbortSignal,
+  run: (command: string, args: string[], options: {
+    cwd: string; env: NodeJS.ProcessEnv; signal: AbortSignal; maxBuffer: number; windowsHide: boolean;
+  }) => Promise<{ stdout: string }> = promisify(execFile),
+) {
+  return async (command: string, cwd: string, env: NodeJS.ProcessEnv) =>
+    (await run(command, ["--version"], { cwd, env, signal, maxBuffer: 4096, windowsHide: true })).stdout;
+}
+
+it("keeps a slow pinned Antigravity probe under the workspace test deadline", async ({ signal }) => {
+  const read = pinnedAntigravityProbe(signal, async (command, args, options) => {
+    expect([command, args]).toEqual(["fixture-agy", ["--version"]]);
+    expect(options.signal).toBe(signal);
+    expect(options).not.toHaveProperty("timeout");
+    return { stdout: "1.5.20\n" };
+  });
+  await expect(read("fixture-agy", "/fixture", {})).resolves.toBe("1.5.20\n");
+});
+
 async function captureModelRequests(
   scenario: BenchmarkCase,
   codexExecutable: string,
@@ -1456,7 +1479,11 @@ async function captureModelRequests(
       ...(scopedAntigravity ? { acpRolloutStore: new AcpRolloutStore(path.join(home, "acp-rollouts")) } : {}),
       createAcpTransport: (agent) => {
         if (!agent.launchDescriptor) throw new Error("Missing benchmark ACP launch descriptor.");
-        const transport = new AcpStdioJsonRpcTransport({ launchDescriptor: agent.launchDescriptor, baseEnv: env });
+        const transport = new AcpStdioJsonRpcTransport({
+          launchDescriptor: agent.launchDescriptor, baseEnv: env,
+          ...(scopedAntigravity && workspaceIsolation
+            ? { readAntigravityVersion: pinnedAntigravityProbe(workspaceIsolation.signal) } : {}),
+        });
         if (capabilities || workspaceIsolation) {
           acpTransports.push(transport);
           const request = transport.request.bind(transport);
@@ -2169,7 +2196,7 @@ function projectRulesInRequest(body: RequestBody, files: { root: string; child: 
 const workspacePrompt = (workspace: string, phase: string) => `Reply OK. Fixture workspace ${workspace}, phase ${phase}.`;
 
 it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
-  "keeps owner and sibling instructions and skills outside each model request", async () => {
+  "keeps owner and sibling instructions and skills outside each model request", async ({ signal }) => {
     if (!codexExecutable || !antigravityExecutable) throw new Error("Set both pinned agent executable paths.");
     const fixture = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-rule-isolation-")));
     const names = ["owner", "orchard", "garden"] as const;
@@ -2212,6 +2239,7 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
             ownerCwd: path.join(fixture, "owner"),
             workspaces,
             launchRows,
+            signal,
           },
         });
         for (const [index, capture] of captures.entries()) {
