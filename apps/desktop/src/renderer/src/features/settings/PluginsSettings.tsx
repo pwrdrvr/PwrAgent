@@ -715,6 +715,10 @@ export function PluginsSettings(props: {
               : []),
           ].join(" · ");
 
+  // Reads can overlap and answer in any order. An answer is shown only when
+  // no read that started after it has been shown already, so a slow read
+  // cannot put back a revision or account a newer one replaced.
+  const connectionReadsRef = useRef({ started: 0, shown: 0 });
   // `background` is a re-read nobody asked for. Its failure must not replace
   // the notice an action just set; the next read reports a lasting problem.
   const loadConnections = useCallback(async (options: { background?: boolean } = {}) => {
@@ -730,9 +734,13 @@ export function PluginsSettings(props: {
     // on a refresh swapped the whole list for "Loading connections..." after
     // every action, which remounted each row -- closing its drawer and, now
     // that sign-ins run side by side, restarting another row's wait.
+    const read = ++connectionReadsRef.current.started;
     try {
       const response = await props.desktopApi.listMcpConnections();
-      setConnections(response.connections);
+      if (read > connectionReadsRef.current.shown) {
+        connectionReadsRef.current.shown = read;
+        setConnections(response.connections);
+      }
       setConnectionsRead(true);
       return true;
     } catch (error) {
@@ -788,13 +796,34 @@ export function PluginsSettings(props: {
 
   // A connection an agent added, or a status answer that changed, shows
   // without a manual refresh. This pane's own actions reload already; the
-  // extra read is answered from main's caches.
-  useEffect(
-    () => props.desktopApi?.onMcpConnectionsChanged?.(
-      () => void loadConnections({ background: true }),
-    ),
-    [loadConnections, props.desktopApi],
-  );
+  // extra read is answered from main's caches. Each read lists every
+  // connection, so a burst of changes (one per GitHub row whose account
+  // arrives, say) shares reads: a change heard during a read asks for one
+  // more after it, which also sees whatever changed while the first ran.
+  useEffect(() => {
+    const subscribe = props.desktopApi?.onMcpConnectionsChanged;
+    if (!subscribe) return;
+    let reading = false;
+    let again = false;
+    const reread = async (): Promise<void> => {
+      reading = true;
+      try {
+        do {
+          again = false;
+          await loadConnections({ background: true });
+        } while (again);
+      } finally {
+        reading = false;
+      }
+    };
+    return subscribe(() => {
+      if (reading) {
+        again = true;
+        return;
+      }
+      void reread();
+    });
+  }, [loadConnections, props.desktopApi]);
 
   // Asked when the edit dialog opens for a local IPC connection, again each
   // time it reopens (a save may have replaced or removed the token), and

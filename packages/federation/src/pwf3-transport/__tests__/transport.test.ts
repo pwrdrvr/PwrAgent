@@ -1,9 +1,9 @@
 import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_HEADER_BYTES, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { decodeClientInit, decodeServerAccept } from "../../pwf3-crypto/index";
-import { decodeWireError } from "../../pwf3/codec";
+import { decodeWireError, encodeWireError } from "../../pwf3/codec";
 import { Mux, Credit, unwrap } from "../mux";
 import { fields, Session, type Options } from "../session";
 import { RetrySupervisor } from "../retry";
@@ -19,7 +19,8 @@ const viewer = identity("viewer");
 beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
 
-function pair(handle: Options["handle"] = async () => {}, scopes = 8191n, features = 3n) {
+function pair(handle: Options["handle"] = async () => {}, scopes = 8191n, features = 3n,
+  thread?: { profile: boolean; handleThread?: Options["handle"] }) {
   const pin = { ...viewer, scopes, revoked: false };
   const close = vi.fn();
   const pause = vi.fn();
@@ -35,9 +36,12 @@ function pair(handle: Options["handle"] = async () => {}, scopes = 8191n, featur
     } };
   }
   const shared = { features: features | 256n, receiveScopes: 8191n, scopes: 8191n, profiles: new Map([[1, 2], [10, 1], [11, 1]]), now: () => time, handle };
-  const server: Session = new Session(port(() => client), { ...shared, identity: host, pins: () => [pin] });
+  if (thread?.profile) shared.profiles.set(2, 1);
+  const server: Session = new Session(port(() => client), {
+    ...shared, identity: host, pins: () => [pin], handleThread: thread?.handleThread,
+  });
   const client: Session = new Session(port(() => server), {
-    ...shared, features: 261n, profiles: new Map([[1, 1], [10, 1], [11, 1]]), identity: viewer, pins: () => [host],
+    ...shared, features: 261n, profiles: new Map(shared.profiles).set(1, 1), identity: viewer, pins: () => [host],
   }, host);
   async function drain() {
     for (let i = 0; i < 100; i++) {
@@ -179,6 +183,36 @@ it("denies unregistered methods before application dispatch", async () => {
   p.client.request(1, "unknown", 500, null, new AbortController().signal);
   await p.drain();
   expect(handle).toHaveBeenCalledWith(expect.objectContaining({ frameType: 3 }), expect.anything(), p.client);
+});
+
+it.each(["thread.reply", "thread.receipt"])("requires an explicit local handler, profile and all grants for %s", async method => {
+  for (const { scopes, profile, installed } of [
+    { scopes: 8191n, profile: true, installed: false }, // Full-trust desktop.
+    { scopes: 7n, profile: false, installed: true },
+    ...[3n, 5n, 6n, 7n].map(scopes => ({ scopes, profile: true, installed: true })),
+  ]) {
+    const owner = vi.fn(async () => {});
+    const generic = vi.fn<Options["handle"]>(async () => {});
+    const p = pair(generic, scopes, 3n, { profile, handleThread: installed ? owner : undefined });
+    await p.drain();
+    // Bypass the caller's grant check to test the receiving session.
+    p.client.send({ lane: 2, frameType: 1, streamId: 1, flags: 0, payload: fields(method, 500, new Map()) });
+    await p.drain();
+    const permitted = installed && profile && scopes === 7n;
+    expect(owner).toHaveBeenCalledTimes(permitted ? 1 : 0);
+    expect(generic).not.toHaveBeenCalled();
+    expect(p.close).not.toHaveBeenCalled();
+
+    // Even a permitted local call cannot use this owner as a relay.
+    p.client.request(2, method, 500, new Map(), new AbortController().signal,
+      { destination: "remote", path: ["viewer"], effectiveScopeMask: 7n });
+    await p.drain();
+    expect(owner).toHaveBeenCalledTimes(permitted ? 1 : 0);
+    expect(generic).toHaveBeenCalledOnce();
+    expect(generic).toHaveBeenCalledWith(expect.objectContaining({ frameType: 3 }), expect.anything(), p.client);
+    p.client.close();
+    p.server.close();
+  }
 });
 
 async function renew(keep: bigint) {
@@ -350,6 +384,88 @@ it("lets a crossed envelope ACK unblock a thread read with the same RPC ID", asy
   p.client.request(1, "backend.readThread", 1000, null, p.client.signal);
   await p.drain();
   expect(received).toEqual([5, 2]);
+});
+
+it.each([2, 3])("replaces blocked items and terminal type %i while preserving a crossed request", async terminal => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const replies: number[] = [];
+  const errors: E[] = [];
+  const crossed = vi.fn();
+  const interrupted = vi.fn();
+  const p = pair(async ({ frameType, streamId, payload }, signal, session) => {
+    if (frameType !== 1) {
+      if (session.peer === viewer.id) return crossed(frameType);
+      replies.push(frameType);
+      if (frameType === 5) await gate;
+      if (frameType === 3) errors.push(unwrap(decodeWireError(payload)).code);
+      return;
+    }
+    const frame = { lane: 2 as const, streamId, flags: 0 };
+    if (session.peer === host.id) {
+      session.send({ ...frame, frameType: 2, payload: fields(true) });
+      return;
+    }
+    // Each item fills half the window including the header and CBOR envelope.
+    const data = Buffer.alloc(262144 - PWF3_HEADER_BYTES - 9);
+    const item = (seq: number) => ({ ...frame, frameType: 5, payload: fields(seq, data) });
+    await session.sendStream(item(0));
+    await session.sendStream(item(1));
+    // With no credit left, interleave a reverse call on the same ID.
+    const blocked = session.sendStream(item(2));
+    session.request(streamId, "navigation.read", 1000, null, session.signal);
+    session.send({ ...frame, frameType: terminal, payload: terminal === 2
+      ? fields(true) : encodeWireError({ code: E.ERR_INTERNAL, retryable: true }) });
+    await blocked.catch(() => interrupted(signal.aborted));
+  });
+  await p.drain();
+  p.client.request(1, "navigation.read", 1000, null, p.client.signal);
+  await p.drain();
+  expect(replies).toEqual([5]);
+  expect(crossed).not.toHaveBeenCalled();
+  p.server.abortReply(1, E.ERR_SCOPE_DENIED);
+  p.server.abortReply(1, E.ERR_CANCELLED);
+  await p.drain();
+  expect(interrupted).toHaveBeenCalledWith(true);
+  release();
+  await p.drain();
+  expect(crossed).toHaveBeenCalledWith(2);
+  expect(replies).toEqual([5, 5, 3]);
+  expect(errors).toEqual([E.ERR_SCOPE_DENIED]);
+  expect(p.close).not.toHaveBeenCalled();
+});
+
+it("retires every reply on a shared route before flushing the first denial", async () => {
+  const route = new AbortController();
+  const received: [number, number][] = [];
+  let start!: () => void;
+  const gate = new Promise<void>(resolve => { start = resolve; });
+  const p = pair(async ({ frameType, streamId }, _, session) => {
+    if (frameType !== 1) {
+      received.push([streamId, frameType]);
+      return;
+    }
+    await gate;
+    const frame = { lane: 2 as const, streamId, flags: 0 };
+    if (streamId === 1) {
+      session.send({ ...frame, frameType: 2, payload: fields(true) });
+      return;
+    }
+    route.signal.addEventListener("abort", () => session.abortReply(streamId, E.ERR_SCOPE_DENIED));
+    await session.sendStream({ ...frame, frameType: 5, payload: fields(0, true) });
+  });
+  await p.drain();
+  for (const id of [1, 2, 3]) p.client.request(id, "navigation.read", 1000, null, p.client.signal);
+  await p.drain();
+  // The unrelated reply releases the writer with both route hits ready to send.
+  p.server.observeFrames({
+    selected() {}, received() {},
+    sent(lane, type) { if (lane === 2 && type === 2) route.abort(); },
+  });
+  start();
+  await p.drain();
+  expect(received).toEqual([[1, 2], [2, 3], [3, 3]]);
+  expect(p.close).not.toHaveBeenCalled();
 });
 
 it("delivers a terminal RPC reply only after earlier stream items settle", async () => {

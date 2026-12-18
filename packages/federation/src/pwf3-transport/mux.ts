@@ -1,4 +1,4 @@
-import { WireErrorCode as ErrorCode, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_HEADER_BYTES, WireErrorCode as ErrorCode, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { Pwf3Codec, type Pwf3Frame } from "../pwf3/codec";
 
 export const flow = ErrorCode.ERR_FLOW_CONTROL_EXCEEDED;
@@ -97,6 +97,7 @@ export class ConsumedCredit {
 }
 
 interface Item {
+  detach?: () => void;
   complete?: (sent: boolean) => void;
   frame: Pwf3Frame;
   bytes: Buffer;
@@ -224,26 +225,42 @@ export class Mux {
     if (!item) queue.streams.delete(id);
   }
 
-  push(frame: Pwf3Frame, queued: number, required = 0n, complete?: Item["complete"]) {
+  // Concurrent feeds share the lane. Reserve one window for terminal
+  // frames so an overloaded publisher can reset without losing the link.
+  canPublish(payloadBytes: number) {
+    return this.lanes[3]!.bytes + payloadBytes + PWF3_HEADER_BYTES <= connectionLimit - streamLimit;
+  }
+
+  push(frame: Pwf3Frame, queued: number, required = 0n, complete?: Item["complete"], publication?: AbortSignal) {
+    if (publication?.aborted) return complete?.(false);
     const bytes = unwrap(Pwf3Codec.encode(frame, this.codec));
     const { lane, streamId } = frame;
     const queue = this.lanes[lane]!;
     const retained = Math.max(bytes.length, frame.payload.length);
     if (queue.bytes + retained > connectionLimit || queue.count >= 4096) throw flow;
     if (complete && bytes.length > streamLimit) throw flow;
-    const item = { complete, frame: unwrap(Pwf3Codec.decode(bytes, this.codec)), bytes, queued, required, retained };
+    const item: Item = { complete, frame: unwrap(Pwf3Codec.decode(bytes, this.codec)), bytes, queued, required, retained };
     const stream: Stream = queue.streams.get(streamId) ?? { items: new Queue<Item>() };
     const request = lane === 2 && frame.frameType === 1;
     if (request && stream.request) throw protocol;
     queue.streams.set(streamId, stream);
     const link = stream.items.append(item);
     if (request) stream.request = link;
+    // Lane 3 shares stream zero across publishers. Only unlink this
+    // publication, even when a reverse feed uses the same subscription ID.
+    if (publication) {
+      const cancel = () => this.remove(stream, link).complete?.(false);
+      publication.addEventListener("abort", cancel, { once: true });
+      item.detach = () => publication.removeEventListener("abort", cancel);
+    }
     queue.count++;
     queue.bytes += retained;
     this.refresh(lane, streamId);
   }
 
   private remove(stream: Stream, link: Link<Item>) {
+    link.value.detach?.();
+    link.value.detach = undefined;
     const { lane, streamId } = link.value.frame;
     const queue = this.lanes[lane]!;
     // The next frame on this stream may be smaller than the one we skipped.
@@ -265,12 +282,16 @@ export class Mux {
 
   cancelReply(streamId: number) {
     const stream = this.lanes[2]!.streams.get(streamId);
-    if (!stream) return;
+    if (!stream) return false;
+    let discarded = false;
     for (let link = stream.items.first; link; link = link.next) {
       // A crossed request and its cancellation belong to the opposite caller.
       const type = link.value.frame.frameType;
-      if (type === 2 || type === 5) this.remove(stream, link).complete?.(false);
+      if (type !== 2 && type !== 3 && type !== 5) continue;
+      this.remove(stream, link).complete?.(false);
+      discarded = true;
     }
+    return discarded;
   }
 
   discardRevoked(lost: bigint, local?: boolean, transfer = true) {

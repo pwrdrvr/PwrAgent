@@ -6,7 +6,7 @@ import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport
 import { WireErrorCode, wireRetryable, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import { bindApplication } from "./pwf3-application";
 import { migrationMethod, migrationProof, restoreGatewayMigration, verifyMigration, type GatewayMigration } from "./pwf3-migration";
-import { gatewayPin, pairingAuthorities, ProductionPolicy } from "./pwf3-production-policy";
+import { gatewayPin, pairingAuthorities, ProductionPolicy, trustedPeerPin } from "./pwf3-production-policy";
 import { resolveActiveProfilePath } from "../profile";
 import { prepareCarrier, type CarrierConfig } from "./pwf3-carrier-host";
 import { readRetainedTranscriptAudio } from "../app-server/transcript-audio";
@@ -4750,13 +4750,22 @@ export class DesktopFederationRuntime {
 
   async resolveTranscriptFiles(target: FederationRemoteTarget, request: ResolveTranscriptFilesRequest) {
     const peer = this.visiblePeers().find((candidate) => candidate.id === target.instanceId);
-    if (!peer?.capabilities.includes("file_pull") || peer.receiverPermissions?.filePull !== true) {
-      throw new Error("File pull is unavailable on the owning machine.");
+    const blocked = (reason: NonNullable<ResolveTranscriptFilesResponse["unavailable"]>["reason"]): ResolveTranscriptFilesResponse =>
+      ({ files: [], unavailable: { reason, owner: peer?.label } });
+    if (!peer || peer.status === "revoked") return blocked("unavailable");
+    if (!peer.capabilities.includes("file_pull")) return blocked("unsupported");
+    if (peer.receiverPermissions?.filePull !== true) {
+      return blocked(peer.receiverPermissions?.filePull === false ? "disabled" : "unavailable");
     }
-    return await this.rpcFor(target).request<ResolveTranscriptFilesResponse>({
-      method: FILE_RESOLVE_TRANSCRIPT_METHOD,
-      params: { references: request.references, thread: request.thread },
-    });
+    try {
+      const { files } = await this.rpcFor(target).request<ResolveTranscriptFilesResponse>({
+        method: FILE_RESOLVE_TRANSCRIPT_METHOD,
+        params: { references: request.references, thread: request.thread },
+      });
+      return { files };
+    } catch {
+      return blocked(peer.status === "connected" ? "unavailable" : "offline");
+    }
   }
 
   async pullMarkdownFile(target: FederationRemoteTarget, request: ReadMarkdownFileRequest) {
@@ -6362,17 +6371,8 @@ export class DesktopFederationRuntime {
               if (!peer.pinnedPublicKeyPem || peer.revokedAt !== undefined || peer.status === "revoked"
                 || peer.status === "rejected" || peer.status === "disabled" || peer.id === localInstanceId) continue;
               try {
-                const pin = gatewayPin(peer.id, peer.pinnedPublicKeyPem);
-                let scopes = 1n;
-                if (peer.permissionRole === "full") {
-                  if (peer.capabilities.includes("thread_detail")) scopes |= 2n;
-                  if (peer.capabilities.includes("thread_navigation")) scopes |= 16n;
-                  if (permissions.remoteShells && peer.capabilities.includes("remote_pty")) scopes |= 64n;
-                  if (permissions.portForwarding && peer.capabilities.includes("service_forward_v2")) scopes |= 128n;
-                  if (peer.capabilities.includes("turn_input_blobs")
-                    || (permissions.filePush && peer.capabilities.includes("file_push"))) scopes |= 512n;
-                }
-                pins.set(peer.id, { ...pin, scopes });
+                pins.set(peer.id, trustedPeerPin(peer.id, peer.pinnedPublicKeyPem, peer.permissionRole,
+                  peer.capabilities, permissions));
               } catch {
                 // An unusable legacy key must never fall through to another pin.
               }
@@ -8800,6 +8800,7 @@ export class DesktopFederationRuntime {
     const newlyRoutedPeers: FederationInstanceId[] = [];
     let policyReadInvalidated = false;
     let directoryChanged = previousPeers.size !== nextPeers.size;
+    let nativeGrantsChanged = directoryChanged;
 
     this.connectedDefaultLabels = undefined;
     this.remotePeerDirectory.clear();
@@ -8809,6 +8810,15 @@ export class DesktopFederationRuntime {
     for (const [peerId, peer] of nextPeers) {
       const previous = previousPeers.get(peerId);
       const nextRoute = nextRoutes.get(peerId);
+      if (!nativeGrantsChanged && (!previous
+        || previousRoutes.get(peerId) !== nextRoute
+        || previous.status !== peer.status
+        || previous.revokedAt !== peer.revokedAt
+        || previous.permissionRole !== peer.permissionRole
+        || previous.capabilities.length !== peer.capabilities.length
+        || previous.capabilities.some((capability, index) => capability !== peer.capabilities[index]))) {
+        nativeGrantsChanged = true;
+      }
       if (
         !previous
         || previous.status !== peer.status
@@ -8869,6 +8879,10 @@ export class DesktopFederationRuntime {
       }
       previousPeers.delete(peerId);
     }
+
+    // A sole gateway receives no broadcast of its own withdrawal. Retire
+    // grants against the complete snapshot before publishing any changes.
+    if (nativeGrantsChanged) this.application?.refreshNative();
 
     // Publish only after the complete snapshot is installed. Status listeners
     // synchronously read visiblePeers() (the application menu is one of them),
@@ -11591,6 +11605,9 @@ function localBackendOperations(
             turnId: submitted.entry.id,
             queueStatus: "queued",
             queueEntryId: submitted.entry.id,
+            position: submitted.position,
+            ...(submitted.sendPosition === undefined ? {} : { sendPosition: submitted.sendPosition }),
+            ...(submitted.queueBlocker ? { queueBlocker: submitted.queueBlocker } : {}),
           };
     },
     async replaceQueuedMessage(request) {

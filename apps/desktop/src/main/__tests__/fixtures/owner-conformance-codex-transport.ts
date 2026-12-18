@@ -251,17 +251,23 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
           }, 25);
         }
       } else if (thread) {
-        this.schedule(() => {
+        const complete = () => {
           // The same turn the Outpost fixture records: one agent message.
           const turn = { id: turnId, status: prompt === "fail" ? "failed" : "completed", items: [{ type: "agentMessage", text: "Fixture result" }], error: prompt === "fail" ? { message: "Fixture failure" } : null };
           const current = OwnerConformanceCodexTransport.threads.get(thread.id)!;
           current.turns.push(turn);
           // Codex reports seconds. A real turn outlasts one, so its end always
-          // moves the thread's activity forward; this one takes 100 ms.
+          // moves the thread's activity forward.
           current.updatedAt = Math.max(Math.floor(Date.now() / 1000), current.updatedAt + 1);
           if (recordsFile) writeFileSync(recordsFile, JSON.stringify(Object.fromEntries(OwnerConformanceCodexTransport.threads)));
           this.notify("turn/completed", { threadId: thread.id, turn });
-        }, 100);
+        };
+        const completionPort = /^hold-completion (\d+)$/.exec(prompt)?.[1];
+        if (completionPort) {
+          void holdOwnerFixtureBoundary(completionPort, this.gates).then(released => { if (released) complete(); });
+        } else {
+          this.schedule(complete, 100);
+        }
       }
     } else if (request.method === "turn/steer" || request.method === "turn/interrupt") {
       if (request.method === "turn/steer" && OwnerConformanceCodexTransport.refusedSteers > 0) {

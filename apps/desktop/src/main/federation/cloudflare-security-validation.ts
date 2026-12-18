@@ -21,6 +21,7 @@ export type CloudflareProbeRequest = {
   endpoint: string;
   id: string;
   upgrade: boolean;
+  device?: boolean;
   credentials?: CloudflareProbeCredentials;
   cookie?: string;
   timeoutMs?: number;
@@ -50,6 +51,7 @@ export async function requestCloudflareProbe(input: CloudflareProbeRequest): Pro
         } : {}),
         ...(input.cookie ? { Cookie: input.cookie } : {}),
         ...(input.upgrade ? {
+          ...(input.device ? { "X-PwrAgent-Device": "1" } : {}),
           Connection: "Upgrade",
           Upgrade: "websocket",
           "Sec-WebSocket-Version": "13",
@@ -124,13 +126,14 @@ export async function validateCloudflareBoundary(options: {
   endpoint: string;
   credentials: CloudflareProbeCredentials;
   probes: CloudflareOriginProbes;
+  device?: boolean;
   gate?: CloudflareGate;
   request?: typeof requestCloudflareProbe;
   signal?: AbortSignal;
 }): Promise<BoundaryCheck[]> {
   const request = async (input: CloudflareProbeRequest) => {
     options.signal?.throwIfAborted();
-    const response = await (options.request ?? requestCloudflareProbe)({ ...input, signal: options.signal });
+    const response = await (options.request ?? requestCloudflareProbe)({ ...input, device: options.device, signal: options.signal });
     options.signal?.throwIfAborted();
     return response;
   };
@@ -149,7 +152,8 @@ export async function validateCloudflareBoundary(options: {
     const negative = options.probes.arm();
     try {
       const accepted = await request({ endpoint: options.endpoint, id: positive.id, upgrade, credentials: options.credentials });
-      const controlPassed = accepted.status === 204 && accepted.proof === positive.proof && positive.observed();
+      const controlPassed = accepted.status === 204 && accepted.proof === positive.proof && positive.observed()
+        && (!options.device || !upgrade || positive.deviceUpgrade());
       const transient = unavailable(accepted, positive.observed());
       checks.push({ label: `${label} with ${noun}`, passed: controlPassed,
         ...(transient && { transient: true }),

@@ -76,10 +76,6 @@ describe("AutoCompactionSettings", () => {
         enabled: true,
         contextWindowTokens: 300_000,
         compactAtPercent: 70,
-        idleBeforeCacheExpiry: true,
-        idleCacheTtlMinutes: 5,
-        idleLeadMinutes: 2,
-        idleMinTokens: 150_000,
       },
     ]);
   });
@@ -128,11 +124,12 @@ describe("AutoCompactionSettings", () => {
     expect(screen.queryByRole("button", { name: "Reset to default" })).not.toBeInTheDocument();
   });
 
-  it("shows only each provider's own built-in defaults without leaking across providers", () => {
+  it("starts Codex with no built-in compaction rules", () => {
     renderSection([], "codex");
+    expect(screen.getByText("PwrAgent has no auto-compaction rules for Codex.")).toBeInTheDocument();
     expect(screen.queryByText("Gemini models")).not.toBeInTheDocument();
-    expect(screen.getByText("GPT-6 models")).toBeInTheDocument();
-    expect(screen.getByText("272k budget · 80% · 218k")).toBeInTheDocument();
+    expect(screen.queryByText(/PwrAgent compacts Codex threads/u)).not.toBeInTheDocument();
+    expect(screen.queryByText("GPT-6 models")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add a rule" })).toBeInTheDocument();
   });
 
@@ -163,9 +160,9 @@ describe("AutoCompactionSettings", () => {
       { provider: "codex", model: "gpt-*", enabled: true, contextWindowTokens: 300_000 },
     ], "codex");
     expect(rules.every((rule) => rule.provider === "codex")).toBe(true);
-    expect(rules.map((rule) => rule.model)).toEqual(["gpt-6*", "gpt-*"]);
+    expect(rules.map((rule) => rule.model)).toEqual(["gpt-*"]);
     expect(autoCompactionRulesForProvider([], "acp:antigravity").map((rule) => rule.model)).toEqual(["gemini-*"]);
-    expect(autoCompactionRulesForProvider([], "codex").map((rule) => rule.model)).toEqual(["gpt-6*"]);
+    expect(autoCompactionRulesForProvider([], "codex")).toEqual([]);
     expect(autoCompactionRulesForProvider([], "claude")).toEqual([]);
     expect(autoCompactionRulesForProvider([], "acp:gemini")).toEqual([]);
   });
@@ -177,7 +174,7 @@ describe("AutoCompactionSettings", () => {
       enabled: fc.boolean(),
     });
     const backends = ["codex", "claude", "acp:antigravity", "acp:gemini", "acp:opencode"] as const;
-    const builtinBackends = new Set(["acp:antigravity", "codex"]);
+    const builtinBackends = new Set(["acp:antigravity"]);
     fc.assert(fc.property(
       fc.array(ruleArb, { maxLength: 6 }),
       (saved) => {

@@ -17,6 +17,8 @@ export type AgentToolCallContext = {
   scriptProject?: string;
   /** Owner-only hook for script calls crossing a connector approval. */
   recheckScriptAccess?: () => Promise<void>;
+  /** Trusted origin for in-process script calls. */
+  source?: "script";
   signal?: AbortSignal;
   /** Local transport response flush; never supplied by tool arguments. */
   responseFlushed?: Promise<void>;

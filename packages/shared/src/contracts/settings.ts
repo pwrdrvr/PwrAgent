@@ -1,3 +1,4 @@
+import type { EmbeddingSettings } from "../embeddings";
 import type { CodexSkillProfile } from "./codex-skill-profiles";
 import type { HotCpuCaptureRules, HotCpuRulePlan } from "../hot-cpu-rules";
 import type { DesktopThreadArchivePolicy } from "../thread-archive-policy";
@@ -2175,6 +2176,9 @@ export type DesktopSettingsSnapshot = {
      */
     providerAutomationStatus?: Record<string, DesktopProviderAutomationStatus>;
     /** The decision model and its providers. Absent on older builds. */
+    embeddings?: EmbeddingSettings;
+    embeddingsKeyPresent?: boolean;
+    embeddingsConfigurationId?: string;
     decisionModels?: DesktopDecisionModelSettings;
     decisionSecrets?: {
       /** Optional; sent as a bearer token to the local decision server. */
@@ -2674,6 +2678,7 @@ export type DesktopSettingsConfigPatch = {
     /** Replaces the saved per-provider automation policy table (`[[models.provider_automation_policies]]`). */
     providerAutomationPolicies?: Record<string, DesktopProviderAutomationPolicyEntry>;
     /** Replaces the whole decision model section. */
+    embeddings?: EmbeddingSettings;
     decisionModels?: DesktopDecisionModelSettings;
     /** Replaces the OpenAI Decisions account ids. Omit a field to clear it. */
     openaiDecisions?: DesktopOpenAIDecisionsSettings;
@@ -3537,6 +3542,14 @@ export type OpenPathResponse = {
   missing?: true;
 };
 
+/** Only the saving window can reveal this copy. The destination stays in main. */
+export type SavedMarkdownCopy = { id: string; name: string };
+
+export type SaveMarkdownCopyRequest = {
+  name: string;
+  content: string;
+};
+
 export type ReadMarkdownFileRequest = {
   path: string;
   federationTarget?: FederationTarget;
@@ -3603,6 +3616,7 @@ export type ResolvedTranscriptFile = {
 };
 
 export type ResolveTranscriptFilesResponse = {
+  unavailable?: { reason: "disabled" | "unsupported" | "offline" | "unavailable"; owner?: string };
   files: ResolvedTranscriptFile[];
 };
 
@@ -3801,6 +3815,7 @@ export const SETTINGS_CREDENTIAL_TEST_KINDS = [
   "line",
   "decision-local",
   "decision-jev",
+  "embeddings",
 ] as const;
 
 export type SettingsCredentialTestKind =
@@ -3819,6 +3834,8 @@ export type SettingsCredentialTestResult = {
   status: SettingsCredentialTestStatus;
   /** Wall-clock ms when the test finished. */
   testedAt: number;
+  /** Saved configuration used by the probe, when the probe has one. */
+  configurationId?: string;
   /** Round-trip duration in ms (subprocess wall-clock or HTTP). */
   durationMs: number;
   /** Identity returned by the probe — bot username, account name, etc.
@@ -3834,6 +3851,8 @@ export type SettingsCredentialTestResult = {
 
 export type SettingsCredentialTestRequest = {
   kind: SettingsCredentialTestKind;
+  /** Bind a probe to the settings the operator saw when requesting it. */
+  configurationId?: string;
 };
 
 export type LineRichMenuSetupRequest =

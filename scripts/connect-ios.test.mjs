@@ -32,17 +32,23 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function phone({ width = 3, failVault = false } = {}) {
+async function phone({ page, write, reply, pending, updated, width = 3, multiple = false, reviews = [], local = new Map(), failVault = false } = {}) {
   dom = new JSDOM(source("Web/index.html"));
   vi.stubGlobal("window", dom.window);
   vi.stubGlobal("document", window.document);
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const host = { id: "owner", hostname: "test.example.com", label: "Owner", team: "team", device: "AA" };
+  const calls = [], failures = new Map();
+  const hosts = multiple ? [host, { ...host, label: "Office", id: "office" }] : [host];
   const reads = [];
-  let changed;
+  let changed, active, downgrade;
   let opens = 0;
-  window.webkit = { messageHandlers: { phone: { postMessage: async ({ action, slot }) => {
-    if (action === "read" && slot === "hosts") return JSON.stringify([host]);
+  window.webkit = { messageHandlers: { phone: { postMessage: async ({ action, slot, data }) => {
+    if (action === "read" && slot === "hosts") return JSON.stringify(hosts);
+    if (action === "read" && pending) return JSON.stringify(pending);
+    if (action === "readLocal") return local.get(slot) ?? "";
+    if (action === "writeLocal" || action === "write") await write?.(action, data);
+    if (action === "writeLocal") local.set(slot, data);
     if (action === "public") return "AA==";
     if (action === "open") return "ready";
     if (action === "read" && failVault) {
@@ -51,32 +57,43 @@ async function phone({ width = 3, failVault = false } = {}) {
     }
     return "";
   } } } };
-  openViewer.mockImplementation(async (_host, identity, signal, invalidate, offline) => {
+  openViewer.mockImplementation(async (_host, identity, signal, invalidate, offline, grantReduced) => {
     opens++;
+    failures.set(_host.id, offline);
     changed = invalidate;
+    downgrade = (scopes = 3) => {
+      active.scopes = scopes;
+      grantReduced(scopes, offline);
+    };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
-    return { read: async (method, args) => {
+    return active = { scopes: _host.id === "office" ? 3 : 7, read: async (method, args) => {
+      calls.push([_host.id, method, args.get(1), args.get(2)]);
+      if (method === "thread.reply") return reply?.(args.get(3)) ?? tuple("dispatched", undefined, args.get(3));
       const cursor = Number(args.get(3) ?? 0);
       reads.push([method, cursor]);
       const list = method === "navigation.read";
-      const rows = Array.from({ length: width }, (_, i) => {
+      const rows = Array.from({ length: multiple ? 1 : width }, (_, i) => {
         const id = String((list ? cursor : -cursor) * (width - 1) + i);
         if (!list) return tuple(id, "assistant", id);
         const row = tuple(id, undefined, undefined, "Thread " + id);
+        if (updated) row.set(8, updated);
         row.set(17, "codex");
+        row.set(18, "Review");
+        row.set(21, reviews);
         return row;
       });
       const next = String(cursor + 1);
-      return list ? new Map([[6, rows], [7, next]]) : tuple(rows, next, true);
+      if (!list) return tuple(rows, next, _host.id !== "office");
+      const result = new Map([[6, rows], [7, next]]);
+      return page ? page(result, cursor) : result;
     } };
   });
   const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
   await import("../apps/ios/client");
   await tick();
   const main = document.getElementById("main");
-  main.querySelector(".row button").click();
   await tick();
-  return { main, tick, reads, invalidate: () => changed(), opens: () => opens };
+  return { main, tick, reads, calls, downgrade: scopes => downgrade(scopes), disconnect: id => failures.get(id)(), invalidate: () => changed(), opens: () => opens };
 }
 
 it.each(["threads", "transcript"])("mounts each distinct row once while paging %s", async view => {
@@ -96,7 +113,7 @@ it.each(["threads", "transcript"])("mounts each distinct row once while paging %
     (history ? main.firstElementChild : main.lastElementChild).click();
     await tick();
     const expected = Array.from({ length: 3 + 2 * page }, (_, i) => String(history ? i - 2 * page : i));
-    expect(rows().map(node => history ? node.dataset.key : JSON.parse(node.dataset.key)[0])).toEqual(expected);
+    expect(rows().map(node => history ? node.dataset.key : JSON.parse(node.dataset.key)[2])).toEqual(expected);
     expect(added).toBe(expected.length);
   }
   observer.disconnect();
@@ -138,4 +155,281 @@ it("schedules only one reconnect when reading the pending receipt fails and clos
   const { tick, opens } = await phone({ failVault: true });
   await tick(3000);
   expect(opens()).toBe(2);
+});
+
+it("keeps colliding routes distinct and scopes writes and failures to their owner", async () => {
+  const { main, tick, calls, disconnect } = await phone({ multiple: true });
+  const rows = () => [...main.querySelectorAll(".thread")];
+  expect(rows()).toHaveLength(2);
+  expect(rows().map(row => row.textContent)).toEqual([
+    expect.stringContaining("Owner"), expect.stringContaining("Office"),
+  ]);
+  rows()[1].click();
+  await tick();
+  expect(calls.at(-1)).toEqual(["office", "thread.readPage", "0", "codex"]);
+  expect(document.querySelector("footer").hidden).toBe(true);
+  document.getElementById("back").click();
+  await tick();
+  disconnect("office");
+  await tick();
+  expect(document.getElementById("status").textContent).toContain("Offline");
+  rows()[0].click();
+  await tick();
+  const editor = document.querySelector("footer textarea");
+  editor.value = "One reply";
+  document.getElementById("send").click();
+  document.getElementById("send").click();
+  await tick();
+  expect(calls.filter(call => call[1] === "thread.reply")).toEqual([["owner", "thread.reply", "0", "codex"]]);
+});
+
+it("reconciles one disconnected owner without refreshing its live sibling", async () => {
+  const { main, tick, calls, disconnect } = await phone({ multiple: true });
+  disconnect("office");
+  expect(main.querySelectorAll(".thread")).toHaveLength(1);
+  await tick(2100);
+  expect(main.querySelectorAll(".thread")).toHaveLength(2);
+  expect(calls.map(([id]) => id)).toEqual(["owner", "office", "office"]);
+  await tick(60000);
+  expect(calls).toHaveLength(3);
+});
+
+it("clears the owner's dashboard rows immediately on loss of read access", async () => {
+  const { main, downgrade } = await phone();
+  expect(main.querySelector(".thread")).toBeTruthy();
+  downgrade(1);
+  expect(main.querySelector(".thread")).toBeNull();
+});
+
+it("immediately disables reply on a directional grant downgrade even with an older permissive page", async () => {
+  const { main, calls, tick, downgrade } = await phone();
+  main.querySelector(".thread").click();
+  await tick();
+  const editor = document.querySelector("footer textarea");
+  editor.value = "Do not dispatch";
+  downgrade();
+  const send = document.getElementById("send");
+  expect(send.disabled).toBe(true);
+  await tick(500);
+  expect(document.querySelector("footer").hidden).toBe(true);
+  send.click();
+  expect(calls.every(([, method]) => method !== "thread.reply")).toBe(true);
+});
+
+it("keeps local watches and drafts on the right owner after reload", async () => {
+  const local = new Map();
+  const first = await phone({ multiple: true, local });
+  first.main.querySelector(".thread").click();
+  await first.tick();
+  document.getElementById("watch").click();
+  const editor = document.querySelector("footer textarea");
+  editor.value = "Keep on phone";
+  editor.dispatchEvent(new window.Event("input"));
+  document.getElementById("back").click();
+  await first.tick();
+  expect([...local.keys()]).toEqual(["owner"]);
+  expect(first.calls.every(([, method]) => method !== "thread.reply")).toBe(true);
+  dom.window.close();
+  vi.resetModules();
+  const second = await phone({ multiple: true, local });
+  const watched = [...document.querySelectorAll("#filters button")].find(b => b.textContent === "Watched");
+  watched.click();
+  expect(second.main.querySelectorAll(".thread")).toHaveLength(1);
+  expect(second.main.textContent).toContain("Owner");
+  second.main.querySelector(".thread").click();
+  await second.tick();
+  expect(document.querySelector("footer textarea").value).toBe("Keep on phone");
+});
+
+it("isolates an unreadable owner vault and restores its watches on retry", async () => {
+  const local = new Map();
+  const get = vi.spyOn(local, "get").mockImplementation(slot => {
+    if (slot === "office") throw new Error("Locked");
+  });
+  const { main, calls, tick } = await phone({ multiple: true, local });
+  expect(calls.map(([id]) => id)).toEqual(["owner"]);
+  expect(document.getElementById("status").textContent).toContain("Office · Storage unavailable");
+  expect(main.querySelectorAll(".thread")).toHaveLength(1);
+  get.mockRestore();
+  local.set("office", JSON.stringify({ device: "AA", watched: [JSON.stringify(["office", "codex", "0"])], drafts: [] }));
+  await tick(2100);
+  expect(calls.map(([id]) => id)).toEqual(["owner", "office"]);
+  document.querySelector("#filters button:nth-of-type(2)").click();
+  expect(main.querySelectorAll(".thread")).toHaveLength(1);
+  expect(main.textContent).toContain("Office");
+});
+
+it("never offers a previous device's receipt for recovery after re-pairing", async () => {
+  const pending = { host: "owner", device: "previous", id: "old", text: "Private",
+    thread: { id: "0", backend: "codex", title: "Old thread" } };
+  const { main, tick, calls } = await phone({ pending });
+  main.querySelector(".thread").click();
+  await tick();
+  expect(document.getElementById("receipt").textContent).toBe("");
+  expect(document.getElementById("send").disabled).toBe(false);
+  expect(calls.map(([, method]) => method)).toEqual(["navigation.read", "thread.readPage"]);
+});
+
+it("keeps focused reviews attached across overlapping pages and live invalidations", async () => {
+  const { main, tick, invalidate } = await phone({ page: page => {
+    for (const row of page.get(6)) {
+      const number = Number(row.get(1)) + 1;
+      row.set(21, [tuple("github.com", "org", "repo", number, "Fix " + number)]);
+    }
+    return page;
+  } });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  const first = main.querySelector(".review");
+  first.focus();
+  let added = 0;
+  const observer = new window.MutationObserver(records => {
+    for (const record of records) added += Array.from(record.addedNodes).filter(node => node.className === "review").length;
+  });
+  observer.observe(main, { childList: true });
+  main.lastElementChild.click();
+  await tick();
+  invalidate();
+  await tick(650);
+  observer.disconnect();
+  expect(main.querySelectorAll(".review")).toHaveLength(5);
+  expect(added).toBe(2);
+  expect(document.activeElement).toBe(first);
+});
+
+it.each(["head", "thread"])("opens the current review after only its %s changes", async change => {
+  let updated = false;
+  const { main, tick, invalidate, calls } = await phone({ page: page => {
+    const row = page.get(6)[updated && change === "thread" ? 1 : 0];
+    const pr = tuple("github.com", "org", "repo", 7, "Repair");
+    pr.set(12, updated && change === "head" ? "new-sha" : "old-sha");
+    row.set(21, [pr]);
+    return page;
+  } });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  updated = true;
+  invalidate();
+  await tick(650);
+  main.querySelector(".review").click();
+  expect(main.textContent).toContain(change === "head" ? "new-sha" : "old-sha");
+  main.querySelector(".notice").click();
+  await tick();
+  expect(calls.at(-1)).toEqual(["owner", "thread.readPage", change === "thread" ? "1" : "0", "codex"]);
+});
+
+it("keeps queue, checks in progress, revision and known zero changes separate", async () => {
+  const pr = tuple("github.com", "group", "repo", 7, "Repair", "failing", "open",
+    "ready_for_review", "main", "fix", "mergeable", "0123456789", "github", true,
+    "merge_queue", "removed", "checks_failed", 0);
+  const { main } = await phone({ reviews: [pr] });
+  document.querySelector("#tabs button:nth-child(3)").click();
+  expect(main.querySelectorAll(".review")).toHaveLength(1);
+  main.querySelector(".review").click();
+  expect(main.textContent).toContain("failing");
+  expect(main.textContent).toContain("still running");
+  expect(main.textContent).toContain("checks failed");
+  expect(main.textContent).toContain("0 files");
+  expect(main.textContent).toContain("0123456789");
+  expect(main.textContent).not.toContain("0 commits");
+});
+
+it.each(["dispatched", "failed", "manual"])("persists draft before dropping the %s receipt", async outcome => {
+  const local = new Map();
+  const gate = Promise.withResolvers();
+  const atClear = [];
+  const stored = () => JSON.parse(local.get("owner")).drafts.map(([, value]) => value);
+  let sending = false;
+  const { main, tick } = await phone({
+    local,
+    write: (action, data) => {
+      if (action === "write" && !data) atClear.push(stored());
+      if (action === "writeLocal" && sending) {
+        const deleting = JSON.parse(data).drafts.length === 0;
+        if (deleting === (outcome === "dispatched")) return gate.promise;
+      }
+    },
+    reply: id => outcome === "failed" ? tuple("completed", "failed", id)
+      : tuple(outcome === "manual" ? "missing" : outcome, undefined, id),
+  });
+  main.querySelector(".thread").click();
+  await tick();
+  const editor = document.querySelector("footer textarea");
+  editor.value = "Test";
+  editor.dispatchEvent(new window.Event("input"));
+  await tick(400);
+  expect(stored()).toEqual(["Test"]);
+  sending = true;
+  document.getElementById("send").click();
+  await tick();
+  if (outcome === "manual") {
+    const click = name => [...document.querySelectorAll("#receipt button")].find(b => b.textContent === name).click();
+    await tick(400);
+    expect(stored()).toEqual([]);
+    click("Resolve");
+    click("Restore draft");
+    await tick();
+  }
+  expect(atClear).toEqual([]);
+  gate.resolve();
+  await tick();
+  expect(atClear).toEqual([outcome === "dispatched" ? [] : ["Test"]]);
+});
+
+it("retains a scheduled invalidation across an expired in-flight cursor", async () => {
+  const gate = Promise.withResolvers();
+  const { main, invalidate, tick, reads } = await phone({ page: (result, cursor) => cursor ? gate.promise : result });
+  invalidate();
+  main.lastElementChild.click();
+  await tick(650);
+  gate.reject(new Error("Cursor expired"));
+  await tick(650);
+  expect(reads.map(([, cursor]) => cursor)).toEqual([0, 1, 0]);
+  expect(document.getElementById("status").textContent).toContain("1 computer live");
+});
+
+it("keeps the browsed range and signals freshness until explicit refresh", async () => {
+  const { main, tick, invalidate, reads } = await phone();
+  main.lastElementChild.click();
+  await tick();
+  const last = [...main.querySelectorAll(".thread")].at(-1);
+  last.focus();
+  invalidate();
+  await tick(1300);
+  expect(main.querySelectorAll(".thread")).toHaveLength(5);
+  expect(document.activeElement).toBe(last);
+  expect(main.textContent).toContain("New activity");
+  expect(reads).toHaveLength(2);
+  main.querySelector(".notice").click();
+  await tick();
+  expect(reads.map(([, cursor]) => cursor)).toEqual([0, 1, 0]);
+  expect(reads.at(-1)).toEqual(["navigation.read", 0]);
+  expect(main.textContent).not.toContain("New activity");
+});
+
+it("distinguishes empty incomplete inventory from a completed empty inventory", async () => {
+  let state = "degraded";
+  const { main, tick, invalidate } = await phone({ width: 0, page: result => result.set(10, tuple(state)) });
+  expect(main.textContent).toContain("unavailable");
+  expect(main.textContent).not.toContain("No matches");
+  state = "checking";
+  invalidate();
+  await tick(650);
+  expect(main.textContent).toContain("updating");
+  state = "complete";
+  invalidate();
+  await tick(650);
+  expect(main.textContent).toContain("No matches");
+});
+
+it("refreshes age in place without a network read and stops the clock on exit", async () => {
+  const { main, reads, tick } = await phone({ updated: Date.now() });
+  const row = main.querySelector(".thread");
+  row.focus();
+  expect(row.textContent).toContain("Now");
+  await tick(120000);
+  expect(row.textContent).toContain("2m");
+  expect(document.activeElement).toBe(row);
+  expect(reads).toHaveLength(1);
+  row.click();
+  await tick(120000);
+  expect(row.textContent).toContain("2m");
 });

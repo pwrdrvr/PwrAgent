@@ -183,13 +183,19 @@ export async function mountCreatedThreadOnTurnViewers(params: {
   }) => Promise<unknown>;
   onError?: (viewer: FederationInstanceId, error: unknown) => void;
 }): Promise<FederationInstanceId[]> {
+  const { created } = params;
+  // Grouped children belong in the parent's inventory. A remote window can
+  // send input to that parent without mounting it in its machine's main window.
+  const parentOwner = created.parent?.instanceId;
+  if (parentOwner && (parentOwner === created.instanceId || parentOwner === params.localInstanceId
+    || parentOwner === params.alreadyMountedOn)) return [];
+  const viewers = params.viewers.viewers(params.turn);
   const targets = createdThreadViewersToMount({
-    viewers: params.viewers.viewers(params.turn),
+    viewers: parentOwner ? viewers.filter((viewer) => viewer === parentOwner) : viewers,
     createdOn: params.created.instanceId,
     localInstanceId: params.localInstanceId,
     ...(params.alreadyMountedOn ? { alreadyMountedOn: params.alreadyMountedOn } : {}),
   });
-  const { created } = params;
   const ref = buildFederatedThreadRef({ backend: created.backend, instanceId: created.instanceId, threadId: created.threadId });
   const summary: NavigationThreadSummary = {
     source: created.backend,

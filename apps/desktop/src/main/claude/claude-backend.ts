@@ -1,3 +1,4 @@
+import { CompactTurnSteerDeferred } from "@pwragent/owner-core/thread-steer-submission-lifecycle";
 import { redactUrlCredentials } from "@pwragent/shared/network-proxy";
 import { markPlanSteps } from "@pwragent/shared/plan-step-stream";
 import {
@@ -139,6 +140,7 @@ import type { NamedReviewPullRequest } from "../../shared/review-command";
 import { formatReviewOutputText, reviewEntryFindings } from "../../shared/review-output";
 
 export type ClaudeBackendOptions = {
+  onCompactionReleased?: (threadId: string) => void;
   resolveRoutedKey?: (id: string) => Promise<string | undefined>;
   routedKeyRevision?: (id: string) => string | undefined;
   assertOwnerAdmission?: () => void;
@@ -647,9 +649,11 @@ type RunningTurn = {
   interrupted?: boolean;
   /** Claude did not answer the interrupt in time; the turn ends without it. */
   abandoned?: boolean;
-  /** Settles once the turn has reported its end. */
   /** True while this turn is running a `/compact` command. */
   isCompactCommand?: boolean;
+  /** SDK compaction can finish while the same ordinary turn continues. */
+  sdkCompacting?: boolean;
+  /** Settles once the turn has reported its end. */
   ended: ClaudeDeferred;
 };
 
@@ -1942,7 +1946,14 @@ export class ClaudeBackend {
   }
 
   isSessionCompacting(threadId: string): boolean {
-    return this.sessions.get(threadId)?.turn?.isCompactCommand === true;
+    const turn = this.sessions.get(threadId)?.turn;
+    return turn?.isCompactCommand === true || turn?.sdkCompacting === true;
+  }
+
+  private releaseSdkCompaction(threadId: string, turn: RunningTurn | undefined): void {
+    if (!turn?.sdkCompacting) return;
+    turn.sdkCompacting = false;
+    if (!turn.isCompactCommand) this.options.onCompactionReleased?.(threadId);
   }
 
   async startTurn(params: ClaudeTurnParams & {
@@ -4565,6 +4576,7 @@ export class ClaudeBackend {
     }
     switch (message.subtype) {
       case "compact_boundary": {
+        this.releaseSdkCompaction(threadId, turn);
         const { trigger, pre_tokens: before, post_tokens: after } = message.compact_metadata;
         const tokens = after !== undefined
           ? `${before.toLocaleString()} → ${after.toLocaleString()} tokens`
@@ -4609,6 +4621,13 @@ export class ClaudeBackend {
         return;
       }
       case "status":
+        // Permission changes also carry a null status, independent of compaction.
+        if (message.compact_result || message.status === "requesting"
+          || (message.status === null && !message.permissionMode)) {
+          this.releaseSdkCompaction(threadId, turn);
+        } else if (turn && message.status === "compacting") {
+          turn.sdkCompacting = true;
+        }
         if (message.compact_result === "failed") {
           const text = `Claude could not compact the conversation.${message.compact_error ? ` ${message.compact_error}` : ""}`;
           await warn(text, await record("Claude compaction failed", text, "warning"));
@@ -5269,8 +5288,8 @@ export class ClaudeBackend {
         throw new Error("Claude has no active turn. Queue the message instead.");
       }
       if (turn.turnId !== params.expectedTurnId) throw new Error("Claude expected active turn id has changed.");
-      if (params.rejectIfCompacting && turn.isCompactCommand) {
-        throw new Error("The Claude turn is compacting and cannot accept steering");
+      if (params.rejectIfCompacting && (turn.isCompactCommand || turn.sdkCompacting)) {
+        throw new CompactTurnSteerDeferred("The Claude turn is compacting and cannot accept steering");
       }
       // Before the query launches, the input stream buffers the steer; the
       // prompt generator sends it right after the first prompt.

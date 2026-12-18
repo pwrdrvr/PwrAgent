@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { registerApplicationIpcHandlers } from "../shell/ipc/applications";
-import { APPLICATION_WORKSPACE_EXISTS_CHANNEL, MARKDOWN_FILE_READ_CHANNEL, TRANSCRIPT_FILES_RESOLVE_CHANNEL } from "../../shared/ipc";
+import { APPLICATION_WORKSPACE_EXISTS_CHANNEL, MARKDOWN_FILE_READ_CHANNEL, MARKDOWN_COPY_SAVE_CHANNEL, MARKDOWN_COPY_REVEAL_CHANNEL, TRANSCRIPT_FILES_RESOLVE_CHANNEL } from "../../shared/ipc";
 import type {
   DesktopApplicationsSnapshot,
   OpenDesktopApplicationRequest,
@@ -46,6 +46,9 @@ const mocks = vi.hoisted(() => {
   const remoteBackend = { openApplication, readApplications, applicationWorkspaceExists: vi.fn(async () => false) };
   return {
     handlers,
+    showSaveDialog: vi.fn(),
+    revealCopy: vi.fn(),
+    fromWebContents: vi.fn(),
     openApplication,
     readApplications,
     resolveTranscriptFiles: vi.fn(async () => ({ files: [{ reference: "notes.md", path: "/owner/notes.md", previewable: true }] })),
@@ -65,8 +68,14 @@ const mocks = vi.hoisted(() => {
   };
 });
 
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, writeFile: vi.fn(fs.writeFile) };
+});
+
 vi.mock("electron", () => ({
-  BrowserWindow: { fromWebContents: vi.fn() },
+  BrowserWindow: { fromWebContents: mocks.fromWebContents },
+  dialog: { showSaveDialog: mocks.showSaveDialog },
   ipcMain: {
     handle: vi.fn(
       (channel: string, handler: (...args: unknown[]) => Promise<unknown>) => {
@@ -79,7 +88,7 @@ vi.mock("electron", () => ({
   },
   shell: {
     openPath: vi.fn(async () => ""),
-    showItemInFolder: vi.fn(),
+    showItemInFolder: mocks.revealCopy,
   },
 }));
 
@@ -128,6 +137,79 @@ describe("application IPC", () => {
     mocks.remoteBackendForTarget.mockClear();
     mocks.showThreadFromToolOutputIncidentExplorer.mockClear();
     mocks.showToolOutputIncidentExplorerWindow.mockClear();
+  });
+
+  it("leaves the original document intact and no staging file after a partial write fails", async () => {
+    registerApplicationIpcHandlers();
+    const save = mocks.handlers.get(MARKDOWN_COPY_SAVE_CHANNEL);
+    const root = await mkdtemp(path.join(os.tmpdir(), "markdown-overwrite-"));
+    try {
+      const filePath = path.join(root, "existing.md");
+      await writeFile(filePath, "original");
+      mocks.fromWebContents.mockReturnValueOnce({});
+      mocks.showSaveDialog.mockResolvedValueOnce({ canceled: false, filePath });
+      const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+      vi.mocked(writeFile).mockImplementationOnce(async (target) => {
+        await fs.writeFile(target, "partial");
+        throw new Error("ENOSPC");
+      });
+      await expect(save?.({ sender: {} }, { name: "copy.md", content: "complete" })).rejects.toThrow("ENOSPC");
+      expect(await readFile(filePath, "utf8")).toBe("original");
+      expect(await readdir(root)).toEqual(["existing.md"]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("cleans up the staged copy if the destination cannot be replaced", async () => {
+    registerApplicationIpcHandlers();
+    const save = mocks.handlers.get(MARKDOWN_COPY_SAVE_CHANNEL);
+    const root = await mkdtemp(path.join(os.tmpdir(), "markdown-replace-"));
+    try {
+      // A directory appeared at the chosen path before the save completed.
+      const filePath = path.join(root, "existing.md");
+      await mkdir(filePath);
+      mocks.fromWebContents.mockReturnValueOnce({});
+      mocks.showSaveDialog.mockResolvedValueOnce({ canceled: false, filePath });
+      await expect(save?.({ sender: {} }, { name: "copy.md", content: "complete" })).rejects.toThrow();
+      expect(await readdir(root)).toEqual(["existing.md"]);
+      expect(await readdir(filePath)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("writes the displayed source only to a confirmed viewer destination", async () => {
+    registerApplicationIpcHandlers();
+    const save = mocks.handlers.get(MARKDOWN_COPY_SAVE_CHANNEL);
+    mocks.fromWebContents.mockReturnValueOnce({}).mockReturnValueOnce({});
+    expect(save).toBeDefined();
+    const root = await mkdtemp(path.join(os.tmpdir(), "markdown-copy-"));
+    try {
+      const filePath = path.join(root, "local.md");
+      const request = { name: "../remote/report (1).md", content: "# Notes 📝\r\n" };
+      await writeFile(filePath, "original");
+      mocks.showSaveDialog.mockResolvedValueOnce({ canceled: true, filePath });
+      expect(await save?.({ sender: {} }, request)).toBe(false);
+      expect(await readFile(filePath, "utf8")).toBe("original");
+      mocks.showSaveDialog.mockResolvedValueOnce({ canceled: false, filePath });
+      const sender = {};
+      const saved = await save?.({ sender }, request) as { id: string; name: string };
+      expect(saved).toEqual({ name: "local.md", id: expect.any(String) });
+      const reveal = mocks.handlers.get(MARKDOWN_COPY_REVEAL_CHANNEL);
+      expect(await reveal?.({ sender: {} }, saved.id)).toBe(false);
+      expect(await reveal?.({ sender }, request.name)).toBe(false);
+      expect(mocks.revealCopy).not.toHaveBeenCalled();
+      expect(await reveal?.({ sender }, saved.id)).toBe(true);
+      expect(mocks.revealCopy).toHaveBeenCalledWith(filePath);
+      expect(await reveal?.({ sender }, saved.id)).toBe(false);
+      expect(mocks.showSaveDialog).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({
+        defaultPath: "report (1).md",
+      }));
+      expect(await readFile(filePath, "utf8")).toBe(request.content);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("routes hydration to the owning peer and never stats a remote path locally", async () => {

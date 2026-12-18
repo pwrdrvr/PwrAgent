@@ -60,6 +60,13 @@ export function SettingsTestBlock(props: {
    * single key that read "entered" ran the test once for each.
    */
   autoRun?: { key: number; ready: boolean };
+  /**
+   * Shows only results for this saved configuration. A result whose
+   * `configurationId` differs, or that has none, belongs to settings that
+   * are no longer saved and is never shown, whether main remembered it or
+   * it finished after a save. Omit for credentials with no configuration id.
+   */
+  scope?: { configurationId: string | undefined };
 }) {
   const desktopApi = props.desktopApi;
   const [result, setResult] = useState<SettingsCredentialTestResult | undefined>(
@@ -67,10 +74,25 @@ export function SettingsTestBlock(props: {
   );
   const [testing, setTesting] = useState(false);
   const onResult = props.onResult;
+  const scopeId = props.scope?.configurationId;
+  const shown = props.scope === undefined
+    || (result?.configurationId !== undefined && result.configurationId === scopeId)
+    ? result
+    : undefined;
+  // Each Test click takes a number; only the latest one, while mounted,
+  // may write its result or end `testing`.
+  const latestRequest = useRef(0);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   useEffect(() => {
-    onResult?.(result);
-  }, [onResult, result]);
+    onResult?.(shown);
+  }, [onResult, shown]);
 
   // Pull the last result on mount so reopening the panel shows
   // "Connected · 2m ago" without re-probing. The main-process tester
@@ -92,22 +114,34 @@ export function SettingsTestBlock(props: {
 
   const onTest = useCallback(async () => {
     if (!desktopApi?.testSettingsCredentials) return;
+    const request = latestRequest.current + 1;
+    latestRequest.current = request;
+    const current = () => mounted.current && latestRequest.current === request;
     setTesting(true);
     try {
-      const next = await desktopApi.testSettingsCredentials({ kind: props.kind });
-      setResult(next);
-    } catch (error) {
-      setResult({
+      // Main refuses to probe unless this is still the saved configuration.
+      const next = await desktopApi.testSettingsCredentials({
         kind: props.kind,
-        status: "failed",
-        testedAt: Date.now(),
-        durationMs: 0,
-        errorMessage: error instanceof Error ? error.message : String(error),
+        ...(scopeId === undefined ? {} : { configurationId: scopeId }),
       });
+      if (current()) setResult(next);
+    } catch (error) {
+      if (current()) {
+        setResult({
+          kind: props.kind,
+          status: "failed",
+          // Stamped with the configuration it ran against, so a save while
+          // it ran still hides it.
+          ...(scopeId === undefined ? {} : { configurationId: scopeId }),
+          testedAt: Date.now(),
+          durationMs: 0,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        });
+      }
     } finally {
-      setTesting(false);
+      if (current()) setTesting(false);
     }
-  }, [desktopApi, props.kind]);
+  }, [desktopApi, props.kind, scopeId]);
 
   const prerequisites = props.prerequisites;
   const missingRequired = (prerequisites ?? []).filter(
@@ -129,12 +163,12 @@ export function SettingsTestBlock(props: {
 
   const status = testing
     ? "testing"
-    : (result?.status ?? "idle");
-  const name = result?.account ?? props.defaultName;
+    : (shown?.status ?? "idle");
+  const name = shown?.account ?? props.defaultName;
   const sub = blockedByPrereqs
     ? `Enter ${missingRequired.map((item) => item.label).join(" and ")} to run the test.`
     : describeSub({
-        result,
+        result: shown,
         defaultSub: props.defaultSub,
         testing,
       });

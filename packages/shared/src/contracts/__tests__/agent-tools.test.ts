@@ -26,6 +26,7 @@ describe("agent tool contracts", () => {
       "star_map",
       "thread_todos",
       "openai_decisions",
+      "embeddings",
       "factory",
     ]);
     expect(isAgentToolCatalogId("automation_inspection")).toBe(true);

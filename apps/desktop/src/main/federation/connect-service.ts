@@ -3,7 +3,7 @@ import { hostname } from "node:os";
 import type { Pin } from "@pwragent/federation/pwf3-crypto/index";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
-import { litePath } from "@pwragent/federation/pwf3-transport/connect-host";
+import { federationSocketPath } from "@pwragent/federation/pwf3-transport/connect-host";
 import type {
   CloudflareSetupRequest, CloudflareSetupStatus, ConnectGatewayReadiness,
 } from "@pwragent/shared/contracts/federation-cloudflare";
@@ -76,7 +76,7 @@ async function protectedGateway(record: ConnectRegistration | undefined, signal:
   const endpoint = "https://" + hostname;
   // Check the exact phone route. A policy on the root alone is insufficient.
   const checks = await validateCloudflareBoundary({
-    endpoint: endpoint + litePath, gate: "oauth", probes: gateway.securityProbes, signal,
+    endpoint: endpoint + federationSocketPath, device: true, gate: "oauth", probes: gateway.securityProbes, signal,
     credentials: { accessClientId: clientId, accessClientSecret: clientSecret },
   });
   signal.throwIfAborted();
@@ -103,6 +103,7 @@ class ManagedConnect {
   private state: Status = { linked: false, state: "off" };
   private readonly pairing = new PhonePairing();
   private registration?: ConnectRegistration;
+  private pins: Pin[] = [];
   private publicKey?: string;
   private refresh?: () => void;
   private controller?: AbortController;
@@ -150,6 +151,15 @@ class ManagedConnect {
     this.held = true;
   };
 
+  private setRegistration(record?: ConnectRegistration) {
+    // Session refresh still checks every pin. Decode the keys once and
+    // preserve pin identity for the verifier's per-pin ID digest cache.
+    this.pins = (record?.devices ?? []).map(({ key, send }) => ({
+      id: "device-" + key, key: Buffer.from(key, "base64url"), scopes: send ? 7n : 3n,
+    }));
+    this.registration = record;
+  }
+
   private stop() {
     clearTimeout(this.retry);
     this.cancel();
@@ -159,7 +169,7 @@ class ManagedConnect {
     this.publicKey = undefined;
     if (this.held) getRuntimeLeaseManager().release("federation", "connect");
     this.held = false;
-    this.registration = undefined;
+    this.setRegistration(undefined);
   }
 
   async dispose() {
@@ -194,7 +204,7 @@ class ManagedConnect {
       else this.mismatches.delete("device-" + request.key);
       const updated = { ...record, devices };
       await saveConnectRegistration(updated);
-      this.registration = updated;
+      this.setRegistration(updated);
       this.refresh?.();
       return;
     }
@@ -237,7 +247,7 @@ class ManagedConnect {
       }
       signal.throwIfAborted();
       if (!target.active()) throw new Error("Gateway changed");
-      this.registration = record;
+      this.setRegistration(record);
       this.start(record, target, signal);
       this.state = { linked: true, state: "online" };
       this.failures = 0;
@@ -273,6 +283,8 @@ class ManagedConnect {
     });
     const identity = Pwf3IdentityKeyStore.fromPem(record.host, record.privateKeyPem);
     this.publicKey = Buffer.from(identity.key).toString("base64url");
+    // A detached route must never consult the replacement gateway's grants.
+    const active = () => !signal.aborted && !!this.active?.();
     const attached = target.gateway.attachPhone(record.hostname, {
       identity, origin: "null", signal,
       // Requests arrive only after the session role exchange, so the phone
@@ -293,11 +305,9 @@ class ManagedConnect {
         }
       },
       local: {
-        pairing: () => !!this.active?.() && !!this.pairing.current,
-        observe: peer => { if (this.active?.()) this.pairing.observe(peer); },
-        pins: (): Pin[] => (this.active?.() ? this.registration?.devices ?? [] : []).map(({ key, send }) => ({
-          id: "device-" + key, key: Buffer.from(key, "base64url"), scopes: send ? 7n : 3n,
-        })),
+        pairing: () => active() && !!this.pairing.current,
+        observe: peer => { if (active()) this.pairing.observe(peer); },
+        pins: () => active() ? this.pins : [],
         subscribe: refresh => {
           this.refresh = refresh;
           return () => { this.refresh = undefined; };

@@ -553,7 +553,7 @@ export function stepAutoCompaction(
         triggerTokens: threshold.triggerTokens,
         rearmTokens: threshold.rearmTokens,
         allowSteer: threshold.duringTurn !== "wait",
-        ...(state.preSleepPending && threshold.preSleepTriggerTokens !== undefined
+        ...(state.preSleepPending
           ? { preSleepTriggerTokens: threshold.preSleepTriggerTokens }
           : {}),
       };

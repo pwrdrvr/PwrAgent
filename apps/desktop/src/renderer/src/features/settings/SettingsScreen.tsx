@@ -2053,6 +2053,9 @@ function SettingsSectionBody(props: {
           models: { openaiDecisions },
         });
       }}
+      onSaveEmbeddings={async (embeddings, onError) => {
+        return await props.settings.writeConfig({ models: { embeddings } }, onError);
+      }}
       onAudioTranscriptionEnabledChange={async (audioTranscriptionEnabled) => {
         return await props.settings.writeConfig({
           models: { audioTranscriptionEnabled },

@@ -1139,6 +1139,17 @@ export class ThreadInspectionTools {
               },
               context,
             );
+          const pendingMessages = this.host().threadTurnQueue.pendingAgentMessages(
+            { backend: args.backend, threadId },
+            { backend: context.backend, threadId: context.threadId },
+          ).map(({ entry, ...receipt }) => ({
+            ...receipt,
+            queueEntryId: entry.id,
+            createdAt: entry.createdAt,
+            promptPreview: truncateThreadInspectionText(
+              entry.input.flatMap(item => item.type === "text" ? [item.text] : []).join("\n"), 240,
+            ),
+          }));
           const pendingApprovals = this.pendingApprovalsForInspection(
             args.backend,
             threadId,
@@ -1154,6 +1165,7 @@ export class ThreadInspectionTools {
                 ...(lastError ? { lastError } : {}),
                 queuedExecutionMode: queued?.mode,
                 queuedExecutionModeAt: queued?.queuedAt,
+                pendingMessages,
                 ...(prAutomation ? { prAutomation } : {}),
                 ...(pendingApprovals.length
                   ? { pendingApprovals, pendingApprovalGuidance: PENDING_APPROVAL_GUIDANCE }

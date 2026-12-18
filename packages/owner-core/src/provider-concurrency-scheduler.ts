@@ -65,6 +65,11 @@ export type ProviderConcurrencyAction =
       id: string;
     }
   | {
+      type: "replace_wait";
+      id: string;
+      replacementId: string;
+    }
+  | {
       type: "cancel_wait";
       id: string;
     }
@@ -265,17 +270,28 @@ export function getProviderConcurrencyStatus(
   };
 }
 
+// Queue reads project every waiting turn. Index each immutable set of wait
+// queues once, but read caps and in-flight counts from the current state.
+const waitIndexes = new WeakMap<
+  ProviderConcurrencyState["waitQueueByProvider"],
+  Map<string, { entry: ProviderConcurrencyWaitEntry; position: number }>
+>();
+
 export function getWaitStateForEntry(
   state: ProviderConcurrencyState,
   id: string,
 ): ProviderConcurrencyWaitState | undefined {
-  for (const queue of state.waitQueueByProvider.values()) {
-    const index = queue.findIndex((entry) => entry.id === id);
-    if (index !== -1) {
-      return buildWaitState(state, queue[index]!, index + 1);
+  if (!state.waitQueueByProvider.size) return undefined;
+  let index = waitIndexes.get(state.waitQueueByProvider);
+  if (!index) {
+    index = new Map();
+    for (const queue of state.waitQueueByProvider.values()) {
+      for (const [i, entry] of queue.entries()) index.set(entry.id, { entry, position: i + 1 });
     }
+    waitIndexes.set(state.waitQueueByProvider, index);
   }
-  return undefined;
+  const wait = index.get(id);
+  return wait && buildWaitState(state, wait.entry, wait.position);
 }
 
 export function getWaitStateForThread(
@@ -516,10 +532,18 @@ export function transitionProviderConcurrencyState(
       };
     }
 
+    case "replace_wait":
     case "cancel_wait": {
       for (const [provider, queue] of state.waitQueueByProvider.entries()) {
-        if (!queue.some((entry) => entry.id === action.id)) continue;
-        const nextQueue = queue.filter((entry) => entry.id !== action.id);
+        const index = queue.findIndex(entry => entry.id === action.id);
+        if (index < 0) continue;
+        // A replacement keeps the original sender, tier and FIFO position.
+        const nextQueue = queue.slice();
+        if (action.type === "replace_wait") {
+          nextQueue[index] = { ...queue[index]!, id: action.replacementId };
+        } else {
+          nextQueue.splice(index, 1);
+        }
         const nextState: ProviderConcurrencyState = {
           ...state,
           waitQueueByProvider: setWaitQueue(
@@ -682,6 +706,10 @@ export class ProviderConcurrencyScheduler {
   startNow(id: string): ProviderConcurrencyWaitEntry | undefined {
     const result = this.dispatch({ type: "start_now", id });
     return result.admitted[0];
+  }
+
+  replaceWait(id: string, replacementId: string): void {
+    this.dispatch({ type: "replace_wait", id, replacementId });
   }
 
   cancelWait(id: string): void {

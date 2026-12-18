@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   findMcpAccessReportTool,
   mayReadMcpAccessUnasked,
@@ -13,12 +13,16 @@ const report: Tool = {
   inputSchema: { type: "object", properties: {} },
 };
 
+// A server may leave an optional field out or send it as null.
+const optional = <T>(value: fc.Arbitrary<T>) =>
+  fc.option(fc.option(value, { nil: null }), { nil: undefined });
+
 const entryArb = fc.record({
   workspace: fc.string({ minLength: 1, maxLength: 8 }).filter((value) => value.trim().length > 0),
-  name: fc.option(fc.string({ maxLength: 8 }), { nil: undefined }),
-  role: fc.option(fc.string({ maxLength: 8 }), { nil: undefined }),
-  platform: fc.option(fc.boolean(), { nil: undefined }),
-  production: fc.option(fc.boolean(), { nil: undefined }),
+  name: optional(fc.string({ maxLength: 8 })),
+  role: optional(fc.string({ maxLength: 8 })),
+  platform: optional(fc.boolean()),
+  production: optional(fc.boolean()),
   permissions: fc.array(fc.string({ minLength: 1, maxLength: 8 }).filter((value) => value.trim().length > 0), { maxLength: 6 }),
 }, { requiredKeys: ["workspace", "permissions"] });
 
@@ -61,6 +65,40 @@ describe("parseMcpAccessReport", () => {
         });
       },
     ));
+  });
+
+  it("keeps first-seen permission order without rescanning every earlier grant", () => {
+    const distinct = Array.from({ length: 64 }, (_, index) => `grant-${index}`);
+    const permissions = [...distinct, " grant-1 ", "grant-0"];
+    const workspaces = [{ workspace: "a", permissions }];
+    // Each new name misses, so includes visits the entire prefix on a miss.
+    let scanned = 0;
+    const includes = Array.prototype.includes;
+    const spy = vi.spyOn(Array.prototype, "includes").mockImplementation(function (this: unknown[], value, fromIndex) {
+      const found = includes.call(this, value, fromIndex);
+      if (!found && typeof value === "string" && value.startsWith("grant-")) scanned += this.length;
+      return found;
+    });
+    let access;
+    try {
+      access = parseMcpAccessReport(report.name, { structuredContent: { workspaces } });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(access).toMatchObject({ state: "reported", workspaces: [{ permissions: distinct }] });
+    expect(scanned).toBeLessThanOrEqual(permissions.length);
+  });
+
+  it("reads a null optional field as absent", () => {
+    expect(parseMcpAccessReport("list_workspaces", {
+      structuredContent: {
+        workspaces: [{ workspace: "w1", name: null, role: null, platform: null, production: null, permissions: ["read"] }],
+      },
+    })).toEqual({
+      state: "reported",
+      source: "list_workspaces",
+      workspaces: [{ id: "w1", name: "w1", permissions: ["read"] }],
+    });
   });
 
   it("fails on an error result or a result of another shape", () => {

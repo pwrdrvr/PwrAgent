@@ -34,6 +34,7 @@
   "composer-short-draft-finalization": {"commits": 2, "note": "Clearing one short draft commits its final journal entry and removes the live draft in a second commit.", "observedWalBytes": 32960, "rowsChanged": 2, "statements": 2},
   "connect-phone-reply": {"commits": 3, "note": "one text turn, one retry and two receipt reads", "observedWalBytes": 24752, "rowsChanged": 3, "statements": 4},
   "connect-profile-lease": {"commits": 2, "note": "gateway start, Connect restore and five tunnel retries, gateway stop", "observedWalBytes": 20600, "rowsChanged": 2, "statements": 2},
+  "embeddings-call": {"commits": 0, "note": "Hosted embeddings success and 401 with an existing named vault key. Zero writes or WAL growth per call.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "corrections-drafted": {"commits": 15, "note": "Two reviewed targets in one Dreaming batch", "observedWalBytes": 230720, "rowsChanged": 27, "statements": 29},
   "corrections-settled": {"commits": 2, "note": "One adoption and one dismissal", "observedWalBytes": 32960, "rowsChanged": 2, "statements": 2},
   "corrections-idle": {"commits": 0, "note": "Rescan after adoption and dismissal", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},

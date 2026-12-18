@@ -88,6 +88,7 @@ describe("desktop config auto-compaction rules", () => {
         idleCacheTtlMinutes: 60,
         idleLeadMinutes: 2,
         idleMinTokens: 50_000,
+        preSleepMinTokens: 160_000,
       },
     ]);
     expect(written).toBe([
@@ -99,6 +100,7 @@ describe("desktop config auto-compaction rules", () => {
       "idle_cache_ttl_minutes = 60",
       "idle_lead_minutes = 2",
       "idle_min_tokens = 50000",
+      "pre_sleep_min_tokens = 160000",
       "",
     ].join("\n"));
     expect(parseDesktopSettingsToml(written, "test.toml").models?.autoCompaction).toEqual([
@@ -110,6 +112,7 @@ describe("desktop config auto-compaction rules", () => {
         idleCacheTtlMinutes: 60,
         idleLeadMinutes: 2,
         idleMinTokens: 50_000,
+        preSleepMinTokens: 160_000,
       },
     ]);
   });

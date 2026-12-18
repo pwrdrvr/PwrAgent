@@ -1,3 +1,5 @@
+import { embeddingAgentTool } from "./agent-tools/pwragent-embeddings-tool";
+import { createOwnerEmbeddingRuntime } from "./embeddings/embedding-runtime";
 import { factoryOpenPrAuthority, resolveEffectiveProjectWorkflow } from "@pwragent/shared/factory-workflow";
 import { wireFactoryWorktreePool } from "./factory/factory-worktree-pool-owner";
 import { factoryPoolBranchName } from "./factory/factory-worktree-pool-git";
@@ -602,6 +604,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     useMachineAcpDiscovery: !host.runtimePolicy || host.runtimePolicy.enabledBackends.some(isAcpBackendId),
     useMachineClaudeDiscovery: !host.runtimePolicy || host.runtimePolicy.enabledBackends.includes("claude"),
   }));
+  const { embeddings, mcp: mcpEmbeddings } = createOwnerEmbeddingRuntime(settings, isRunning);
+  registry.setEmbeddingAgentTool(() => embeddingAgentTool(mcpEmbeddings, async (caller) =>
+    Boolean(caller.turnId) && await registry.resolveAgentCallerExecutionMode(caller) === "full-access",
+  ));
   const service = initializeDesktopAppServerService();
   ownerSubscriptions.add(installGithubMergeStackTransport({
     requestGithubForOperatorMergePreflight: (...args) => service.getForgeCiClient().requestGithubForOperatorMergePreflight(...args),
@@ -2811,7 +2817,7 @@ wireOwnerRendererEvents();
   })() : undefined;
   if (bootMode === "active-profile") void getManagedConnect().run({ action: "restore" });
   return {
-    isRunning, registry, service, config, settings, federationRuntime, messagingRuntime,
+    isRunning, registry, service, config, settings, embeddings, federationRuntime, messagingRuntime,
     mcpGateway, scheduledActions, automations, leaseManager, federationLease, messagingLease,
     queues, resourceCheckouts, factoryAdmission, factoryBranchReview, factoryScaling,
     factoryPublication: factoryCommands?.factoryPublication,

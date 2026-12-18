@@ -6,7 +6,7 @@ import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import { projectCollection } from "../app-server/pwf3-collection-service";
 import { EventStream } from "@pwragent/federation/pwf3-navigation/events";
-import { CollectionRpc, type CollectionRoute, type RelayRead, type Read } from "@pwragent/federation/pwf3-navigation/rpc";
+import { CollectionRpc, registeredProjection, type CollectionRoute, type RelayRead, type Read } from "@pwragent/federation/pwf3-navigation/rpc";
 import { guardMutation, stampOrigin } from "@pwragent/federation/pwf3-navigation/origin";
 import { peerRow, readDelta, readPeer, type PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
@@ -57,7 +57,9 @@ export class Pwf3NavigationBridge {
   private async sources(request: CollectionRead, signal: AbortSignal) {
     const publisher = this.publisher;
     if (publisher && request.collection_id === Id.PEER_DIRECTORY) {
-      return { ...this.owner.sources, [Id.PEER_DIRECTORY]: () => directoryProjection(publisher) };
+      const snapshot = directoryProjection(publisher);
+      const projection = registeredProjection(request) ? { ...snapshot, epoch: publisher.epoch } : snapshot;
+      return { ...this.owner.sources, [Id.PEER_DIRECTORY]: () => projection };
     }
     return this.owner.forRead(request, signal);
   }

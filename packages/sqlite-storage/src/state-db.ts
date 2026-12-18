@@ -46,6 +46,7 @@ import { RESTART_CONTINUATION_SCHEMA } from "./state-schema.js";
 import { MESSAGING_REQUEST_SCHEMA } from "./state-schema.js";
 import { OPENAI_DECISION_VERSIONS_SCHEMA, THREAD_SANDBOX_SCHEMA } from "./state-schema.js";
 import { migratePrReferenceIdentities } from "./migrate-pr-reference-identities.js";
+import { PWF3_COMMAND_RECEIPT_SCHEMA } from "./pwf3-command-receipt-schema";
 import { DURABLE_TURN_REQUEST_SCHEMA } from "./durable-turn-request-schema";
 import {
   ensureThreadSubAgentPanelSchema,
@@ -3244,6 +3245,7 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     // claimed version 74, so a profile can hold either version without the
     // other's table. Both are idempotent.
     db.exec(DURABLE_TURN_REQUEST_SCHEMA);
+    db.exec(PWF3_COMMAND_RECEIPT_SCHEMA);
     db.exec(`
       CREATE TABLE IF NOT EXISTS factory_admission (
         project_key TEXT NOT NULL,

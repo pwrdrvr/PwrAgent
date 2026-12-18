@@ -77,15 +77,17 @@ function workspace(value: unknown): McpConnectionAccessWorkspace | undefined {
   const id = text(entry.workspace);
   if (!id) return undefined;
   const name = text(entry.name) ?? id;
-  if (entry.role !== undefined && typeof entry.role !== "string") return undefined;
-  if (entry.platform !== undefined && typeof entry.platform !== "boolean") return undefined;
-  if (entry.production !== undefined && typeof entry.production !== "boolean") return undefined;
+  // A serializer may write null for an optional field it has no value for.
+  const present = (field: unknown) => field !== undefined && field !== null;
+  if (present(entry.role) && typeof entry.role !== "string") return undefined;
+  if (present(entry.platform) && typeof entry.platform !== "boolean") return undefined;
+  if (present(entry.production) && typeof entry.production !== "boolean") return undefined;
   if (!Array.isArray(entry.permissions)) return undefined;
-  const permissions: string[] = [];
+  const permissions = new Set<string>();
   for (const permission of entry.permissions) {
     const cleaned = text(permission);
     if (!cleaned) return undefined;
-    if (!permissions.includes(cleaned)) permissions.push(cleaned);
+    permissions.add(cleaned);
   }
   const role = text(entry.role);
   return {
@@ -94,7 +96,7 @@ function workspace(value: unknown): McpConnectionAccessWorkspace | undefined {
     ...(role ? { role } : {}),
     ...(entry.platform === true ? { platform: true as const } : {}),
     ...(entry.production === true ? { production: true as const } : {}),
-    permissions,
+    permissions: [...permissions],
   };
 }
 

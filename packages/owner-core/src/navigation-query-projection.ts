@@ -176,8 +176,13 @@ const EMPTY_DETACHED_SETTLED: ReadonlySet<NavigationThreadSummary> = new Set();
 const EMPTY_SETTLED_CHILD_COUNTS: ReadonlyMap<string, number> = new Map();
 const EMPTY_DETACHED_SNOOZED: ReadonlySet<NavigationThreadSummary> = new Set();
 const EMPTY_SNOOZED_CHILD_COUNTS: ReadonlyMap<string, number> = new Map();
+type SiblingBucket = {
+  keys: string[];
+  nativePositions?: Map<string, number>;
+};
 type TrayProjection = {
-  childrenByParent: ReadonlyMap<string, NavigationThreadSummary[]>;
+  childrenByParent: ReadonlyMap<string, SiblingBucket>;
+  indexBytes: number;
   directories: WeakMap<NavigationDirectorySummary, ScopedTrayProjection>;
   bytes: number;
 };
@@ -408,7 +413,15 @@ export function createNavigationQuerySnapshot(index: NavigationQueryIndex, onWor
   const shared = prefix && prefix.length <= copy.threads.length
     && prefix.every((row, position) => row === copy.threads[position]) ? prefix : copy.threads;
   const token = prepared?.token ?? Symbol("navigation-index");
+  const priorRows = prior?.acceleration.projection?.threadsByIdentity;
+  const reuseOrder = prior?.trays && priorRows && previous?.localInstanceId === copy.localInstanceId
+    && (copy.threads === previous?.threads || (priorRows.size === copy.threads.length
+      && projection.threadsByIdentity.size === priorRows.size && copy.threads.every((row) => {
+        const old = priorRows.get(threadKey(row));
+        return old && sameSiblingInputs(old, row);
+      })));
   snapshots.set(copy, { shell, sharedThreads: shared, rowOwners, token, lensOrder: prepared?.lensOrder ?? token,
+    trays: reuseOrder ? carryTrayOrder(prior.trays) : undefined,
     acceleration, bytes, onWork, counts: prepared?.counts });
   return copy;
 }
@@ -717,10 +730,11 @@ export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacem
   // its optional acceleration before updating the maps synchronously. A reader
   // still holding an older observation can always derive its own maps from it.
   previous.acceleration.projection = undefined;
-  previous.trays = undefined;
   const projection = prepared;
   let ownersChanged = false;
   let bytes = previous.bytes;
+  let siblingTrays = previous.trays;
+  previous.trays = undefined;
   let sameLensOrder = !evaluatedAtAdvanced;
   let sameAttentionGeometry = !evaluatedAtAdvanced;
   let filingChanged = false;
@@ -741,6 +755,7 @@ export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacem
   for (const position of replacements.keys()) {
     const old = index.threads[position]!;
     const row = detached[position]!;
+    if (siblingTrays && !sameSiblingInputs(old, row)) siblingTrays = undefined;
     const sameGeometry = attentionGeometryMatches(old, row);
     filingChanged ||= isSettledDirectoryRoot(old) !== isSettledDirectoryRoot(row)
       || (!sameGeometry && projection.filedThreads.size > 0);
@@ -783,7 +798,7 @@ export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacem
   });
   if (filingChanged) bytes += refreshSidebarFiling(next, projection);
   const token = Symbol("navigation-index");
-  snapshots.set(next, { ...previous, token, lensOrder: sameLensOrder ? previous.lensOrder : token, sharedThreads: detached, trays: undefined,
+  snapshots.set(next, { ...previous, token, lensOrder: sameLensOrder ? previous.lensOrder : token, sharedThreads: detached, trays: carryTrayOrder(siblingTrays),
     acceleration: { projection }, bytes, counts: sameAttentionGeometry ? compactThreadCounts(counts) : undefined,
     rowOwners: ownersChanged ? snapshotRowOwners(next) : previous.rowOwners,
     attentionDelta: attentionRows && { from: previous.token, rows: attentionRows } });
@@ -2263,7 +2278,7 @@ function selectQueryThreads(params: {
   directoryMembers?: readonly NavigationThreadSummary[];
   directoryParentOf?: (thread: NavigationThreadSummary) => NavigationIdentity | undefined;
   directorySections?: DirectoryThreadSections;
-  childrenByParent?: TrayProjection["childrenByParent"];
+  trays?: TrayProjection;
   onWork?: NavigationProjectionWork;
   /** A split lens's root resolver, shared with the page's collection size. */
   lensRootOf?: (thread: NavigationThreadSummary) => NavigationThreadSummary;
@@ -2276,8 +2291,9 @@ function selectQueryThreads(params: {
     const parent = params.threadsByIdentity.get(key);
     const members = params.trayMembers;
     if (query.directoryKey !== undefined && (!parent || !members?.has(parent))) return [];
-    const candidates = params.childrenByParent
-      ? params.childrenByParent.get(key) ?? [] : params.index.threads;
+    const candidates = params.trays
+      ? orderedSiblings(params.trays, key, params)?.keys.map((id) => params.threadsByIdentity.get(id)!) ?? []
+      : params.index.threads;
     params.onWork?.("tray-candidates", candidates.length);
     // A tray outside Settled / Snoozed leaves out each child filed apart from
     // it. Reuse the cached per-directory detached sets when available so
@@ -2288,9 +2304,9 @@ function selectQueryThreads(params: {
       && !(query.settled === "exclude" && !members && inSettled(thread))
       && !detachedSettled?.has(thread)
       && !detachedSnoozed?.has(thread)
-      && (params.childrenByParent !== undefined || (isOrdinaryThread(thread)
+      && (params.trays !== undefined || (isOrdinaryThread(thread)
         && childParentKey(thread, params.parentCandidates) === key)));
-    return sortSubthreadSummaries(parent ?? {}, children);
+    return params.trays ? children : sortSubthreadSummaries(parent ?? {}, children);
   }
   // Exact selection uses the prepared identity map.
   const ordinaryThreads = query.kind === "exact" ? [] : params.index.threads.filter(isOrdinaryThread);
@@ -2667,23 +2683,54 @@ function childParentKey(thread: NavigationThreadSummary, candidates: ReadonlyMap
   return parent && identityKey(parent);
 }
 
+// Buckets retain identities and ranks only. Directory membership and rows must
+// come from the current observation, including after a status-only patch.
+function carryTrayOrder(trays: TrayProjection | undefined): TrayProjection | undefined {
+  return trays && { ...trays, directories: new WeakMap(), bytes: trays.indexBytes };
+}
+
+function sameSiblingInputs(left: NavigationThreadSummary, right: NavigationThreadSummary): boolean {
+  return left === right || (left.id === right.id && left.source === right.source
+    && left.createdAt === right.createdAt && isOrdinaryThread(left) === isOrdinaryThread(right)
+    && left.parentThreadId === right.parentThreadId && left.parentThreadBackend === right.parentThreadBackend
+    && left.parentThreadInstanceId === right.parentThreadInstanceId
+    && isDeepStrictEqual(left.federation?.ref.target, right.federation?.ref.target)
+    && isDeepStrictEqual(left.handoffOrigin, right.handoffOrigin)
+    && isDeepStrictEqual(left.subthreadOrder, right.subthreadOrder));
+}
+
+function orderedSiblings(trays: TrayProjection, key: string, prepared: Pick<ProjectionIndex, "threadsByIdentity">): SiblingBucket | undefined {
+  const bucket = trays.childrenByParent.get(key);
+  if (!bucket || bucket.nativePositions) return bucket;
+  const rows = bucket.keys.map((id) => prepared.threadsByIdentity.get(id)!);
+  const ordered = sortSubthreadSummaries(prepared.threadsByIdentity.get(key) ?? {}, rows);
+  bucket.keys = ordered.map(threadKey);
+  bucket.nativePositions = new Map();
+  for (const [position, row] of ordered.entries()) {
+    if (!navigationIdentity(row).ownerInstanceId) bucket.nativePositions.set(bucket.keys[position]!, bucket.nativePositions.size);
+  }
+  return bucket;
+}
+
 function readTrayProjection(index: NavigationQueryIndex, snapshot: CertifiedSnapshot,
   prepared: ProjectionIndex, onWork?: NavigationProjectionWork): TrayProjection | undefined {
   if (snapshot.trays) return snapshot.trays;
-  const bytes = 128 * index.threads.length + 256;
+  let bytes = 192 * index.threads.length + 256;
   if (bytes > (snapshot.trayBudget ?? MAX_TRAY_PROJECTION_BYTES)) return undefined;
   onWork?.("tray-index", index.threads.length);
-  const childrenByParent = new Map<string, NavigationThreadSummary[]>();
-  // Preserve the inventory's order for siblings with the same creation time.
+  const childrenByParent = new Map<string, SiblingBucket>();
   for (const thread of index.threads) {
     if (!isOrdinaryThread(thread)) continue;
     const key = childParentKey(thread, prepared.parentCandidates);
     if (!key) continue;
+    const id = threadKey(thread);
     const children = childrenByParent.get(key);
-    if (children) children.push(thread);
-    else childrenByParent.set(key, [thread]);
+    bytes += 2 * (id.length + (children ? 0 : key.length));
+    if (children) children.keys.push(id);
+    else childrenByParent.set(key, { keys: [id] });
   }
-  return snapshot.trays = { childrenByParent, directories: new WeakMap(), bytes };
+  if (bytes > (snapshot.trayBudget ?? MAX_TRAY_PROJECTION_BYTES)) return undefined;
+  return snapshot.trays = { childrenByParent, directories: new WeakMap(), indexBytes: bytes, bytes };
 }
 
 function scopedTrayProjection(trays: TrayProjection, directory: NavigationDirectorySummary,
@@ -3188,7 +3235,7 @@ export function projectNavigationQuery(params: {
     directoryMembers,
     directoryParentOf,
     directorySections,
-    childrenByParent: trays?.childrenByParent,
+    trays,
     onWork,
   });
   if (((query.kind === "lens" && query.lens === "attention")
@@ -3265,18 +3312,30 @@ export function projectNavigationQuery(params: {
       const parentThread = threadsByIdentity.get(identityKey(parent));
       if (parentThread) parents.set(identityKey(parent), parentThread);
     }
-    const siblings = new Map<string, NavigationThreadSummary[]>();
-    for (const thread of params.index.threads) {
-      if (!isOrdinaryThread(thread) || navigationIdentity(thread).ownerInstanceId) continue;
-      const parent = parentIdentity(thread, parentCandidates);
-      const key = parent && identityKey(parent);
-      if (!key || !parents.has(key)) continue;
-      const children = siblings.get(key) ?? [];
-      children.push(thread);
-      siblings.set(key, children);
-    }
-    for (const [key, children] of siblings) {
-      sortSubthreadSummaries(parents.get(key)!, children).forEach((thread, order) => siblingOrders.set(threadKey(thread), order));
+    const indexed = parents.size && snapshot?.acceleration.projection
+      ? readTrayProjection(params.index, snapshot, prepared, onWork) : undefined;
+    if (indexed) {
+      for (const thread of selectedThreads) {
+        const parent = childParentKey(thread, parentCandidates);
+        if (!parent || !parents.has(parent)) continue;
+        const id = threadKey(thread);
+        const position = orderedSiblings(indexed, parent, prepared)?.nativePositions?.get(id);
+        if (position !== undefined) siblingOrders.set(id, position);
+      }
+    } else if (parents.size) {
+      const siblings = new Map<string, NavigationThreadSummary[]>();
+      for (const thread of params.index.threads) {
+        if (!isOrdinaryThread(thread) || navigationIdentity(thread).ownerInstanceId) continue;
+        const parent = parentIdentity(thread, parentCandidates);
+        const key = parent && identityKey(parent);
+        if (!key || !parents.has(key)) continue;
+        const children = siblings.get(key) ?? [];
+        children.push(thread);
+        siblings.set(key, children);
+      }
+      for (const [key, children] of siblings) {
+        sortSubthreadSummaries(parents.get(key)!, children).forEach((thread, order) => siblingOrders.set(threadKey(thread), order));
+      }
     }
   }
   const pullRequestPositions: number[] = [];

@@ -1,15 +1,16 @@
-import { expect, it } from "vitest";
+import * as subthreads from "@pwragent/shared/subthreads";
+import { expect, it, vi } from "vitest";
 import fc from "fast-check";
 import type { NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { createNavigationQuerySnapshot, projectNavigationQuery, replaceNavigationQueryRows, type NavigationQueryIndex } from "../navigation-query-projection";
 import { NavigationQueryStore } from "../navigation-query-store";
 
-function inventory(projects: number[], parents: number[]): NavigationQueryIndex {
+function inventory(projects: number[], parents: number[], ids?: string[]): NavigationQueryIndex {
   const threads: NavigationThreadSummary[] = projects.map((project, index) => ({
-    id: `thread-${index}`, source: "codex", title: `Thread ${index}`, titleSource: "explicit",
+    id: ids?.[index] ?? `thread-${index}`, source: "codex", title: `Thread ${index}`, titleSource: "explicit",
     linkedDirectories: [{ id: `project-${project}`, kind: "local", label: `Project ${project}`, path: `/project-${project}` }],
     inbox: { inInbox: false },
-    ...(parents[index]! >= 0 ? { parentThreadId: `thread-${parents[index]}`, parentThreadBackend: "codex" as const } : {}),
+    ...(parents[index]! >= 0 ? { parentThreadId: ids?.[parents[index]!] ?? `thread-${parents[index]}`, parentThreadBackend: "codex" as const } : {}),
   }));
   return { threads, directories: [...new Set(projects)].map((project) => ({
     key: `directory:/project-${project}`, kind: "directory", label: `Project ${project}`, path: `/project-${project}`,
@@ -209,20 +210,68 @@ it("keeps a cross-project audit and its fixes in their own directory", () => {
   expect(project(index, { kind: "children", parent: root }).entries.map(({ row }) => row.id)).toEqual(["thread-1"]);
 });
 
+it.each([undefined, 123])("preserves sibling positions across inventory refreshes with tied creation time %s", (createdAt) => {
+  // Distinct opaque IDs can have the same Unicode collation weight.
+  const index = inventory([0, 0, 0], [-1, 0, 0], ["thread-0", "\u00e9", "e\u0301"]);
+  for (const child of index.threads.slice(1)) child.createdAt = createdAt;
+  const parent = { backend: "codex" as const, threadId: "thread-0" };
+  const page = project(index, { kind: "children", parent, directoryKey: "directory:/project-0" });
+  const refreshed = { ...index, threads: [...index.threads].reverse() };
+  expect(page.entries).toHaveLength(2);
+  for (const [position, { row }] of page.entries.entries()) {
+    const selected = project(refreshed, { kind: "exact", identities: [{ backend: row.source, threadId: row.id }] });
+    expect(selected.entries[0]?.siblingOrder).toBe(position);
+  }
+});
+
+it("sorts a tray once across selections, activity updates and inventory permutations", async () => {
+  const raw = inventory([0, 0, 0], [-1, 0, 0]);
+  let index = createNavigationQuerySnapshot(raw);
+  const store = new NavigationQueryStore();
+  const read = (query: NavigationQueryRequest["query"]) => store.readPage({
+    scopeKey: "remote-viewer", loadIndex: async () => index,
+    request: { protocol: 2, consumer: "main-sidebar", inventory: "owner", query },
+  });
+  const parent = { backend: "codex" as const, threadId: "thread-0" };
+  const children = () => read({ kind: "children", parent, directoryKey: "directory:/project-0" });
+  const select = async (threadId: string) => (await read({ kind: "exact",
+    identities: [{ backend: "codex", threadId }] })).entries[0]?.siblingOrder;
+  const sort = vi.spyOn(subthreads, "sortSubthreadSummaries");
+  try {
+    expect((await children()).entries.map(({ row }) => row.id)).toEqual(["thread-1", "thread-2"]);
+    expect(await select("thread-2")).toBe(1);
+    index = replaceNavigationQueryRows(index, new Map([[1, { ...index.threads[1]!, threadStatus: "active" }]]),
+      new Set(), 2, new Map());
+    expect(await select("thread-1")).toBe(0);
+    index = createNavigationQuerySnapshot({ ...index, threads: [...index.threads].reverse() }, undefined, undefined, index);
+    expect(await select("thread-2")).toBe(1);
+    expect(sort).toHaveBeenCalledTimes(1);
+    index = replaceNavigationQueryRows(index, new Map([[2, { ...index.threads[2]!, subthreadOrder: ["thread-2"] }]]),
+      new Set(), 3, new Map());
+    expect(await select("thread-2")).toBe(0);
+    expect((await children()).entries.map(({ row }) => row.id)).toEqual(["thread-2", "thread-1"]);
+    expect(sort).toHaveBeenCalledTimes(2);
+  } finally {
+    sort.mockRestore();
+  }
+});
+
 // The native owner's complete child query is the ordering oracle. Exact
 // metadata batches must retain that order even when most siblings are absent.
 it("gives exact owner rows their position in the native parent's complete child order", () => {
   fc.assert(fc.property(fc.uniqueArray(fc.integer(), { minLength: 2, maxLength: 32 }), (permutation) => {
     const index = inventory(Array(permutation.length + 1).fill(0), [-1, ...permutation.map(() => 0)]);
     const parent = index.threads[0]!;
-    index.threads.slice(1).forEach((thread, position) => { thread.createdAt = position; });
+    index.threads.slice(1).forEach((thread, position) => { thread.createdAt = position % 3; });
     parent.subthreadOrder = permutation.map((value, position) => ({ value, id: index.threads[position + 1]!.id }))
       .sort((a, b) => a.value - b.value).filter((_, position) => position % 3 !== 0).map(({ id }) => id);
     const oracle = project(index, { kind: "children", parent: { backend: "codex", threadId: parent.id } });
+    const refreshed = { ...index, threads: [parent, ...permutation.map((value, position) =>
+      ({ value, thread: index.threads[position + 1]! })).sort((a, b) => a.value - b.value).map(({ thread }) => thread)] };
     for (let offset = 1; offset < index.threads.length; offset += 3) {
       const query = { kind: "exact" as const, identities: index.threads.slice(offset, offset + 3)
         .map((thread) => ({ backend: thread.source, threadId: thread.id })) };
-      const owner = projectNavigationQuery({ index, request: { protocol: 2, inventory: "owner", consumer: "main-sidebar", query } });
+      const owner = projectNavigationQuery({ index: refreshed, request: { protocol: 2, inventory: "owner", consumer: "main-sidebar", query } });
       for (const entry of owner.entries) {
         expect(entry.siblingOrder).toBe(oracle.entries.findIndex(({ row }) => row.id === entry.row.id));
       }

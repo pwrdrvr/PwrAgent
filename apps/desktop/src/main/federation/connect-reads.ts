@@ -3,7 +3,9 @@ import { Pwf3CollectionId as Id, WireErrorCode as E, wireRetryable } from "@pwra
 import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import type { DurableTurnPayload, DurableTurnReceipt, SubmitDurableTurnRequest, GetDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
 import { connectOrigin, hostId } from "@pwragent/federation/connect";
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { resolveCheckState, resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
+import { isNavigationThreadInAttention, isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
+import { buildThreadIdentityKey, isNavigationThreadRunning, navigationThreadInAttentionScope, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { AppServerReadThreadRequest, AppServerThreadReplay } from "@pwragent/shared/contracts/normalized-app-server";
 import { CborSizeError, failure } from "@pwragent/federation/pwf3/cbor";
 import { encodeWireError } from "@pwragent/federation/pwf3/codec";
@@ -12,6 +14,7 @@ import { EventStream } from "@pwragent/federation/pwf3-navigation/events";
 import { body, record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { fields, type Options, type Session } from "@pwragent/federation/pwf3-transport/session";
 import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
+import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
 import { createCollectionService, MAX_PWF3_PROJECTION_BYTES, projectCollection } from "../app-server/pwf3-collection-service";
 
 // The phone has no general-purpose owner projection. Bind only the snapshot
@@ -23,29 +26,94 @@ for (const id of Object.values(Id)) {
   };
 }
 
+interface Inventory {
+  threads: readonly NavigationThreadSummary[];
+  evaluatedAt?: number;
+  approvalRequestThreadKeys?: ReadonlySet<string>;
+  userInputRequestThreadKeys?: ReadonlySet<string>;
+  inputRequestThreadKeys?: ReadonlySet<string>;
+  openQuestionThreadKeys?: ReadonlySet<string>;
+  coverage?: { state: string };
+}
+
 interface Owner {
   replies?: {
     ownerId(): string;
     submit(scope: string, submission: SubmitDurableTurnRequest): Promise<DurableTurnReceipt>;
     get(scope: string, lookup: GetDurableTurnRequest): Promise<DurableTurnReceipt | null>;
   };
-  index(signal: AbortSignal): Promise<{ threads: readonly NavigationThreadSummary[] }>;
+  index(signal: AbortSignal): Promise<Inventory>;
   read(request: AppServerReadThreadRequest & { preserveAutomaticArchive: true }): Promise<{ replay?: AppServerThreadReplay }>;
 }
 
-function project(threads: readonly NavigationThreadSummary[], seq: bigint) {
+// Keep the same membership rules as the owner. Only emit presentation
+// fields, never pending request contents, checkout paths or forge URLs.
+function attention(thread: NavigationThreadSummary, index: Inventory, now: number) {
+  if (!thread.inbox) return "Recent";
+  const key = buildThreadIdentityKey(thread.source, thread.id);
+  const approval = index.approvalRequestThreadKeys?.has(key);
+  const input = index.userInputRequestThreadKeys?.has(key);
+  const question = thread.hasOpenQuestion || index.openQuestionThreadKeys?.has(key);
+  const needsInput = approval || input || index.inputRequestThreadKeys?.has(key);
+  if (!isNavigationThreadInAttention(thread, { now, needsInput, hasOpenQuestion: question })) return "Recent";
+  if (approval) return "Approval needed";
+  if (input || needsInput) return "Input needed";
+  if (question) return "Open question";
+  if (navigationThreadInAttentionScope(thread, "failed", { now })) return "Turn failed";
+  if (navigationThreadInAttentionScope(thread, "held", { now })) return "Message held";
+  if (thread.dependencyBlocked || thread.dependencyReview) return "Check dependency";
+  return isNavigationThreadRunning(thread) ? "Running" : "Review";
+}
+
+// Budgets count UTF-16 units. Keep a complete scalar at the cut so one
+// presentation field cannot make the entire CBOR inventory unencodable.
+function boundedText(text: string, limit: number) {
+  if (text.length <= limit) return text;
+  const last = text.charCodeAt(limit - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit);
+}
+
+function project(index: Inventory, seq: bigint) {
+  const now = index.evaluatedAt ?? Date.now();
   const members = new Map<string, NavigationThreadSummary>();
-  const rows = [];
-  for (const thread of threads) {
+  const attentionRows = [], otherRows = [];
+  for (const thread of index.threads) {
     if (thread.federation) continue;
     members.set(JSON.stringify([thread.source, thread.id]), thread);
     // Keep the PWF3 thread list field numbers. Field 17 disambiguates ACP backends.
     const row = tuple(thread.id, thread.parentThreadId, undefined, thread.title, undefined,
       thread.source === "codex" ? 1 : thread.source === "claude" ? 2 : 3, undefined, thread.updatedAt);
     row.set(17, thread.source);
-    rows.push(row);
+    const state = attention(thread, index, now);
+    row.set(18, state);
+    row.set(19, thread.inbox?.inInbox === true && !isThreadSnoozed(thread, now));
+    const projectLabel = thread.checkoutProject?.label ?? thread.linkedDirectories?.[0]?.label;
+    if (projectLabel) row.set(20, boundedText(projectLabel, 100));
+    if (thread.prs?.length) {
+      row.set(21, thread.prs.slice(0, 8).map(pr => tuple(
+        pr.provider, pr.org, pr.repo, pr.number, pr.title === undefined ? undefined : boundedText(pr.title, 160),
+        pr.checksAllSkipped ? "skipped" : resolveCheckState(pr),
+        resolveLifecycleState(pr), pr.reviewState ?? (pr.state === "draft" ? "draft" : undefined),
+        pr.baseRefName, pr.headRefName, pr.mergeState, pr.headSha,
+        parsePullRequestReferenceUrl(pr.url)?.kind, pr.checksStillRunning,
+        pr.mergeQueue?.kind, pr.mergeQueue?.state, pr.mergeQueue?.removedReason,
+        pr.changedFiles, pr.additions, pr.deletions, pr.commitCount, pr.baseSha,
+        pr.allowedMergeMethods, pr.mergeQueue?.position,
+      )));
+      row.set(22, thread.prs.length);
+    }
+    if (thread.summary) row.set(23, boundedText(thread.summary, 160));
+    if (index.coverage && index.coverage.state !== "complete") row.set(24, true);
+    if (thread.pinnedRank !== undefined || thread.isPinned) row.set(25, true);
+    if (thread.model) row.set(26, boundedText(thread.model, 120));
+    if (thread.createdAt !== undefined) row.set(27, thread.createdAt);
+    if (state === "Recent") otherRows.push(row);
+    else attentionRows.push(row);
   }
-  return { members, snapshot: projectCollection(rows, seq) };
+  // Field 24 remains for older viewers. Collection metadata also covers
+  // empty inventories and participates in the revision used by cursors.
+  const projection = index.coverage ? { scope: null, metadata: tuple(index.coverage.state) } : undefined;
+  return { members, snapshot: projectCollection(attentionRows.concat(otherRows), seq, undefined, projection) };
 }
 
 export class ConnectReads {
@@ -64,7 +132,7 @@ export class ConnectReads {
     signal.throwIfAborted();
     let value = this.projections.get(index);
     if (!value) {
-      value = project(index.threads, this.sequence);
+      value = project(index, this.sequence);
       if (value.snapshot.backingBytes <= MAX_PWF3_PROJECTION_BYTES) this.projections.set(index, value);
     }
     return value;

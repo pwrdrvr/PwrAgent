@@ -1,4 +1,5 @@
 import { scriptSdkTool, type ScriptSdkHandler } from "./pwragent-script-sdk-tool";
+import type { AgentToolDefinition } from "./agent-tool-definition";
 import { assignedAgentTools, type AssignedAgentHandler } from "./pwragent-assigned-agent-tools";
 import { workflowTools, type WorkflowHandler } from "./pwragent-workflow-graph-agent-tools";
 import { scriptTools, type ScriptHandler } from "./pwragent-script-agent-tools";
@@ -147,6 +148,7 @@ export function resolveAgentToolCatalogs(params: {
   threadTodoHandler?: PwrAgentThreadTodoHandler;
   fileOutlineTool?: import("./agent-tool-definition").AgentToolDefinition;
   terminalOutputHandler?: TerminalOutputToolHandler;
+  embeddingAgentTool?: AgentToolDefinition;
   openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
   factoryHandler?: PwrAgentFactoryHandler;
   researchHandler?: ResearchAgentHandler;
@@ -252,6 +254,8 @@ export function resolveAgentToolCatalogs(params: {
     params.openAIDecisionsHandler,
   );
   const openAIDecisionsDynamicTools = openAIDecisionsRouter.buildDynamicToolSpecs();
+  const embeddingsRouter = params.embeddingAgentTool ? new AgentToolRouter([params.embeddingAgentTool]) : undefined;
+  const embeddingsDynamicTools = embeddingsRouter?.buildDynamicToolSpecs() ?? [];
   const factoryRouter = buildPwrAgentFactoryToolRouter(params.factoryHandler);
   const factoryDynamicTools = factoryRouter.buildDynamicToolSpecs();
   return [
@@ -408,6 +412,22 @@ export function resolveAgentToolCatalogs(params: {
         }),
       },
     },
+    ...(embeddingsRouter ? [{
+      id: "embeddings" as const,
+      dynamicTools: embeddingsDynamicTools,
+      router: embeddingsRouter,
+      summary: {
+        id: "embeddings" as const,
+        namespace: PWRAGENT_TOOL_NAMESPACE,
+        enabled: true,
+        toolCount: countDynamicTools(embeddingsDynamicTools),
+        fingerprint: buildCatalogFingerprint({
+          id: "embeddings",
+          namespace: PWRAGENT_TOOL_NAMESPACE,
+          tools: embeddingsDynamicTools,
+        }),
+      },
+    }] : []),
     {
       id: "factory",
       scriptEnabled: Boolean(params.factoryHandler),

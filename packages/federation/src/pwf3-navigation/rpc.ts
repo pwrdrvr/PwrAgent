@@ -44,11 +44,42 @@ export function incomingRoute(session: Session, value: DetCbor | undefined, requ
 
 export type RelayRead = (route: CollectionRoute, budget: number, ...args: Parameters<Read>) => ReturnType<Read>;
 
-// Only registered projections with a replay cursor use collection.read.
-// Preserve the inventory adapter for callers using scalar resume sequences.
-export function registeredProjection({ collection_id: id, scope_params: scope }: CollectionRead) {
+// The desktop inventory still takes null and flat ThreadKey selectors.
+// Translate at the edge. Every gateway sends the same registered scope.
+function nativeScope({ collection_id: id, scope_params: scope }: CollectionRead) {
+  if (scope === null) {
+    if (id === Id.THREAD_LIST) return tuple("lens", "full", tuple("inventory"));
+    if (id === Id.PROJECT_DIRS) return tuple("roots");
+    if (id === Id.PEER_DIRECTORY) return tuple("visible");
+  } else if (scope instanceof Map && typeof scope.get(1) === "string" && typeof scope.get(2) === "string") {
+    if (id === Id.THREAD_QUEUE) return tuple(scope, "summary");
+    if (id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.SCHEDULED_ACTIONS) return tuple("thread", scope);
+  }
+  return scope;
+}
+
+function inventoryRequest(request: CollectionRead) {
+  const { collection_id: id, scope_params: scope } = request;
+  if (!(scope instanceof Map)) return request;
+  if ((id === Id.PEER_DIRECTORY && scope.get(1) === "visible") || (id === Id.PROJECT_DIRS && scope.get(1) === "roots")
+    || (id === Id.THREAD_LIST && scope.get(1) === "lens" && scope.get(2) === "full"
+      && scope.get(3) instanceof Map && record(scope.get(3)).size === 1 && record(scope.get(3)).get(1) === "inventory")) {
+    return { ...request, scope_params: null };
+  }
+  if ((id === Id.THREAD_TODOS || id === Id.THREAD_DEPENDENCIES || id === Id.SCHEDULED_ACTIONS) && scope.get(1) === "thread") {
+    return { ...request, scope_params: scope.get(2)! };
+  }
+  return request;
+}
+
+// LiveCollections attaches the owner replay epoch to native snapshots.
+const nativeReads = new WeakSet<CollectionRead>();
+export function registeredProjection(request: CollectionRead) {
+  if (nativeReads.has(request)) return true;
+  const { collection_id: id, scope_params: scope } = request;
   if (!(scope instanceof Map)) return false;
-  return (id === Id.THREAD_LIST && (scope.get(1) === "lens" || scope.get(1) === "exact"))
+  return (id === Id.PEER_DIRECTORY && scope.get(1) === "visible")
+    || (id === Id.THREAD_LIST && (scope.get(1) === "lens" || scope.get(1) === "exact"))
     || (id === Id.THREAD_QUEUE && scope.get(1) instanceof Map);
 }
 
@@ -80,14 +111,10 @@ export class CollectionRpc {
       this.pending.set(id, finish);
       signal.addEventListener("abort", cancel, { once: true });
       try {
-        const params = requestMap(negotiated(session, request));
-        if (registeredProjection(request)) {
-          session.request(id, "collection.read", budget, params, signal, outgoingRoute(session, route));
-        } else if (route) {
-          params.set(9, route.target);
-          params.set(10, route.path);
-          session.request(id, "relay.collection.read", budget, params, signal);
-        } else session.request(id, "navigation.read", budget, params, signal);
+        const native = !!route || registeredProjection(request);
+        const read = negotiated(session, request);
+        const params = requestMap(native ? { ...read, scope_params: nativeScope(read) } : read);
+        session.request(id, native ? "collection.read" : "navigation.read", budget, params, signal, outgoingRoute(session, route));
       } catch {
         finish(failure(E.ERR_INVALID_REQUEST));
       }
@@ -118,26 +145,26 @@ export class CollectionRpc {
       return true;
     }
     const envelope = body(payload);
-    const oldRelay = envelope.get(1) === "relay.collection.read";
     const native = envelope.get(1) === "collection.read";
-    if (!oldRelay && !native && envelope.get(1) !== "navigation.read") return false;
+    if (!native && envelope.get(1) !== "navigation.read") return false;
     let result: Result;
     let page: Uint8Array | undefined;
     let request: CollectionRead | undefined;
     try {
       request = negotiated(session, readRequest(envelope.get(3)));
+      if (native) request = inventoryRequest(request);
       const code = denied(session, request.collection_id, session.receiveScopes);
       const capture = (bytes: Uint8Array) => { page = bytes; };
       const params = record(envelope.get(3));
       const scopedList = request.collection_id === Id.THREAD_LIST && request.scope_params !== null;
       if (code) result = failure(code);
-      else if (native !== registeredProjection(request) || (!native && envelope.has(5))
-        || [...params.keys()].some(k => k < 1 || k > (oldRelay ? 10 : 8))) result = failure(E.ERR_INVALID_REQUEST);
+      else if (!native && (registeredProjection(request) || envelope.has(5))
+        || [...params.keys()].some(k => k < 1 || k > 8)) result = failure(E.ERR_INVALID_REQUEST);
       else if (!scopedList && unsupportedInventoryScope(request)) result = failure(E.ERR_SCOPE_DENIED);
       else {
         if (scopedList) decodeValue(collections[Id.THREAD_LIST].scope, request.scope_params);
-        const route = incomingRoute(session, oldRelay ? tuple(params.get(9), params.get(10), session.receiveScopes)
-          : envelope.get(5), collectionRule(request.collection_id)![0]);
+        if (native) nativeReads.add(request);
+        const route = incomingRoute(session, envelope.get(5), collectionRule(request.collection_id)![0]);
         result = !route ? await read(request, signal, capture)
           : relay ? await relay(route, uint(envelope.get(2)), request, signal, capture)
           : failure(E.ERR_SCOPE_DENIED);
