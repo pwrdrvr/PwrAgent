@@ -4,7 +4,7 @@ import type { ThreadGitRunner } from "../app-server/thread-git-actions";
 import { createFactoryLaunchPublisher } from "../factory-launch-publish";
 import { readFactoryLaunchRemote } from "../factory-launch-git";
 import { createFactoryLaunchPull } from "../factory-launch-forge";
-import { origin } from "./helpers/factory-publish-fixture";
+import { origin, url } from "./helpers/factory-publish-fixture";
 import { factoryLaunchDescription } from "../factory-launch-forge";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { checkpoint, recordingForge } from "./helpers/factory-publish-fixture";
@@ -48,6 +48,10 @@ function simulation(schedule = async (_label: string) => {}, input = checkpoint(
     await schedule(args.join(" "));
     switch (args[0]) {
       case "remote": return "https://github.com/test/demo.git";
+      case "fetch": return "";
+      case "rev-parse": return model.base;
+      case "merge-base": return model.base;
+      case "diff": return "topic.txt\0";
       case "ls-remote": return (args.includes("refs/heads/main") ? `${model.base}\trefs/heads/main\n` : "") + (model.remote ? `${model.remote}\trefs/heads/topic` : "");
       case "status": return `# branch.oid ${input.headOid}\n# branch.head topic\n` + (model.dirty ? "? mine" : "");
       case "--no-replace-objects": return "G";
@@ -75,6 +79,31 @@ function simulation(schedule = async (_label: string) => {}, input = checkpoint(
   });
   return { publisher, input, state, model, ports };
 }
+
+it.each(["open_pr", "rebase", "uncertain"] as const)("reads only the original claim after a policy and base change (%s)", async (kind) => {
+  const { publisher, input, state, model } = simulation();
+  if (kind === "rebase") input.step = { id: "rebase", kind, label: "Refresh", gate: "auto" };
+  if (kind === "uncertain") state.afterPost = async () => { throw new Error("lost"); };
+  const prior = await publisher().advance(input);
+  expect(prior.status).toBe(kind === "uncertain" ? "running" : "completed");
+  const { projectKey, claimId, branch, baseBranch, headOid, baseOid, policyKey, step, worktreePath } = input;
+  const claim = { projectKey, claimId, branch, baseBranch, headOid, baseOid, policyKey, worktreePath, planDigest: "plan" };
+  const running = { stepId: step.id, startedAt: 1, claim };
+  const authorize = vi.fn(async () => { throw new Error("obsolete claim"); });
+  const stale = {
+    ...input, resume: true, reconcileOnly: true, authorize, baseOid: "f".repeat(40), policyKey: "new-policy",
+    item: { ...input.item, run: { ...input.item.run!, running } },
+  };
+  const effects = () => structuredClone({ files, state: [state.reads, state.posts, state.attachments, state.publications], model });
+  const before = effects();
+  const result = await publisher().advance(stale);
+  if (kind === "uncertain") expect(result.status).toBe("running");
+  else expect(result).toEqual(prior);
+  claim.baseOid = stale.baseOid;
+  expect((await publisher().advance(stale)).status).toBe("running");
+  expect(authorize).not.toHaveBeenCalled();
+  expect(effects()).toEqual(before);
+});
 
 it("two owners and duplicate wakeups cause one push and one ready PR across interleavings", async () => {
   await fc.assert(fc.asyncProperty(fc.scheduler(), fc.boolean(), async (scheduler, alreadyPushed) => {
@@ -109,11 +138,33 @@ it("checks the actual authority again after forge admission", async () => {
   expect(state.posts).toHaveLength(0);
 });
 
+it("adopts a confirmed push after a base change only with a fresh review and verification", async () => {
+  const first = simulation();
+  first.state.beforePost = async () => { first.model.base = "e".repeat(40); };
+  expect((await first.publisher().advance(first.input)).status).toBe("blocked");
+  expect(first.model.pushes).toBe(1);
+  expect(first.state.posts).toHaveLength(0);
+  const fresh = simulation(undefined, checkpoint("/project", first.input.headOid, first.model.base));
+  fresh.input.claimId = "fresh";
+  // An absent remote result cannot authorize another push for the same SHA.
+  expect((await fresh.publisher().advance(fresh.input)).status).toBe("blocked");
+  fresh.model.remote = first.model.remote;
+  expect((await fresh.publisher().advance({
+    ...fresh.input, threadId: "peer", item: { ...fresh.input.item, threadId: "peer" },
+  })).status).toBe("blocked");
+  expect((await fresh.publisher().advance({ ...fresh.input, item: {
+    ...fresh.input.item, run: first.input.item.run,
+  } })).status).toBe("blocked");
+  expect((await fresh.publisher().advance(fresh.input)).status).toBe("completed");
+  expect(fresh.model.pushes).toBe(0);
+  expect(fresh.state.posts).toHaveLength(1);
+});
+
 it("a second owner seeing the first owner's PR cannot replay the CI and merge handoff", async () => {
   const { publisher, input, state } = simulation();
   expect(await publisher().advance(input)).toMatchObject({ status: "completed" });
   expect(await publisher().advance({ ...input, resume: true, claimId: "racing" })).toMatchObject({ status: "blocked" });
-  expect(await publisher().advance({ ...input, resume: true })).toMatchObject({ status: "completed" });
+  expect(await publisher().advance({ ...input, resume: true })).toMatchObject({ status: "completed", prNumber: 7, prUrl: url });
   expect(state.publications).toHaveLength(1);
 });
 
@@ -135,7 +186,7 @@ it("two simultaneous recoveries of one acknowledged claim deliver one handoff", 
   const results = await Promise.all([resume(), resume()]);
   expect(state.attachments).toHaveLength(1);
   expect(state.publications).toHaveLength(1);
-  expect(results.some((result) => result.status === "completed")).toBe(true);
+  expect(results.find((result) => result.status === "completed")).toMatchObject({ prNumber: 7, prUrl: url });
   expect(results.some((result) => result.status === "blocked")).toBe(false);
 });
 
@@ -144,10 +195,29 @@ it("resumes an interrupted handoff after attachment without repeating that write
   const observe = ports.observePublication;
   ports.observePublication = async () => { throw new Error("owner stopped"); };
   expect((await publisher().advance(input)).status).toBe("running");
+  expect((await publisher().advance({ ...input, resume: true })).status).toBe("running");
   ports.observePublication = observe;
   expect((await publisher().advance({ ...input, resume: true })).status).toBe("completed");
   expect(state.attachments).toHaveLength(1);
   expect(state.publications).toHaveLength(1);
+  expect(state.posts).toHaveLength(1);
+});
+
+it("replays the original publication after a lost observer acknowledgment even after a PR rename", async () => {
+  const { publisher, ports, state, input } = simulation();
+  const observe = ports.observePublication;
+  Object.assign(state.pull, { title: "Original title" });
+  ports.observePublication = async (publication) => {
+    await observe(publication);
+    throw new Error("lost acknowledgment");
+  };
+  expect((await publisher().advance(input)).status).toBe("running");
+  Object.assign(state.pull, { title: "New title" });
+  ports.observePublication = observe;
+  expect((await publisher().advance({ ...input, resume: true })).status).toBe("completed");
+  expect(state.publications).toHaveLength(2);
+  expect(state.publications[1]).toEqual(state.publications[0]);
+  expect(state.attachments).toHaveLength(1);
   expect(state.posts).toHaveLength(1);
 });
 
@@ -227,7 +297,7 @@ it("allows one exact operator approval for ask and always sends ready", async ()
   expect(await publisher().advance(input)).toMatchObject({ status: "blocked" });
   expect(model.pushes).toBe(0);
   const result = await publisher().advance({ ...input, approved: true });
-  expect(result.status, JSON.stringify(result)).toBe("completed");
+  expect(result).toMatchObject({ status: "completed", prNumber: 7, prUrl: url });
   expect(state.posts).toMatchObject([{ draft: false }]);
 });
 

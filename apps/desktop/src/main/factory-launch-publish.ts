@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { lock } from "proper-lockfile";
 import { BUILTIN_PR_LATE_WORKFLOW_ID, factoryOpenPrAuthority } from "@pwragent/shared/factory-workflow";
 import { defaultThreadGitRunner, type ThreadGitRunner } from "./app-server/thread-git-actions";
@@ -96,8 +97,9 @@ function publicationReceipts(dir: string, target: FactoryLaunchTarget, input: Fa
   const key = digest(branch);
   const root = join(dir, "publication");
   const path = (effect: string) => join(root, `${key}.${effect}`);
-  const identity = digest([input.backend, input.threadId, input.ownerProjectKey, input.worktreePath,
-    input.headOid, input.baseOid, input.policyKey, input.baseBranch, input.claimId]);
+  const thread = [input.backend, input.threadId, input.ownerProjectKey, input.worktreePath];
+  const pushOwner = digest(thread);
+  const identity = digest([...thread, input.headOid, input.baseOid, input.policyKey, input.baseBranch, input.claimId]);
   const prior = async (effect: string) => {
     try {
       return await readFile(path(effect), "utf8");
@@ -127,8 +129,11 @@ function publicationReceipts(dir: string, target: FactoryLaunchTarget, input: Fa
       suffix = "-after-" + number;
     }
   };
-  const deliver = async (suffix: string, number: number, attach: () => Promise<void>, observe: () => Promise<unknown>) => {
-    const value = identity + ":" + number;
+  const deliver = async (
+    suffix: string, publication: FactoryLaunchPublication,
+    attach: () => Promise<void>, observe: PublisherPorts["observePublication"],
+  ) => {
+    const value = identity + ":" + publication.prNumber;
     let compromised = false;
     // The create receipt exists before submission. Its heartbeat lock covers
     // the check and both downstream calls across owners, including restarts.
@@ -145,22 +150,31 @@ function publicationReceipts(dir: string, target: FactoryLaunchTarget, input: Fa
       const delivered = await prior("delivered" + suffix);
       if (delivered === value) return;
       const attached = await prior("attached" + suffix);
-      if (delivered || (attached && attached !== value)) throw new Error("The recorded PR identity changed.");
-      if (!attached) {
+      if (delivered) throw new Error("The recorded PR identity changed.");
+      let original = publication;
+      if (attached !== undefined) {
+        const saved = JSON.parse(attached) as { value: string; publication: FactoryLaunchPublication };
+        // Titles are mutable. Replay the exact original handoff on a lost
+        // acknowledgment, after rechecking every field that identifies it.
+        if (saved.value !== value || !isDeepStrictEqual(
+          { ...saved.publication, prTitle: undefined }, { ...publication, prTitle: undefined },
+        )) throw new Error("The recorded PR identity changed.");
+        original = saved.publication;
+      } else {
         check();
-        await attach();
+        await attach().catch(() => { throw new PendingPublication("Retrying attachment of the confirmed ready PR."); });
         check();
-        await reserve("attached" + suffix, value);
+        await reserve("attached" + suffix, JSON.stringify({ value, publication }));
       }
       check();
-      await observe();
+      await observe(original).catch(() => { throw new PendingPublication("Retrying the confirmed ready PR handoff."); });
       check();
       await reserve("delivered" + suffix, value);
     } finally {
       await release().catch(() => undefined);
     }
   };
-  return { identity, prior, reserve, generation, deliver };
+  return { identity, pushOwner, prior, reserve, generation, deliver };
 }
 
 async function publishFactoryLaunch(
@@ -188,7 +202,10 @@ async function publishFactoryLaunch(
   const suffix = await receipts.generation(closed);
   const pushKey = `push-${input.headOid}`;
   const pushOwner = await receipts.prior(pushKey);
-  if (pushOwner !== undefined && pushOwner !== receipts.identity) {
+  // A changed base can invalidate the claim after a successful push. The
+  // same thread may adopt that exact remote commit with fresh evidence.
+  // Only the original claim may recover a dispatched PR request below.
+  if (pushOwner !== undefined && (pushOwner !== receipts.pushOwner || head !== input.headOid)) {
     throw new Error("A different publication owns this push. Reconcile its claim before opening a PR.");
   }
   const prior = await receipts.prior("create" + suffix);
@@ -206,7 +223,7 @@ async function publishFactoryLaunch(
         authorize: async () => {
           if (await lookup() || await remote() !== head) throw new Error("PR or remote branch changed before pushing.");
           await authorize();
-          await receipts.reserve(pushKey);
+          await receipts.reserve(pushKey, receipts.pushOwner);
           dispatched = true;
         },
       }, git).catch((error: unknown) => {
@@ -233,18 +250,67 @@ async function publishFactoryLaunch(
     headOid: input.headOid, baseOid: input.baseOid, reviewedHeadOid: review.reviewedHeadOid,
   };
   try {
-    await receipts.deliver(suffix, pull.prNumber,
-      () => ports.attach(input, publication.prUrl), () => ports.observePublication(publication));
+    await receipts.deliver(suffix, publication,
+      () => ports.attach(input, publication.prUrl), (original) => ports.observePublication(original));
   } catch (error) {
     if (prior !== undefined) throw error;
     throw new PendingPublication(`Confirming the handoff for ${pull.prUrl}.`);
   }
-  return completed(input, `Ready PR #${pull.prNumber} • ${pull.prUrl}`);
+  const result = {
+    ...completed(input, `Ready PR #${pull.prNumber} • ${pull.prUrl}`),
+    prNumber: pull.prNumber,
+    prUrl: pull.prUrl,
+  };
+  return result;
 }
 
 // Preserve the scheduler claim. Its next sweep reads actual remote state before
 // doing anything else. A missing result is never a license to retry the write.
 class PendingPublication extends Error {}
+
+type Completion = Extract<FactoryLaunchResult, { status: "completed" }> & { prNumber?: number; prUrl?: string };
+
+// A stale scheduler claim no longer grants access to the project or forge.
+// Consult only the original completion. A missing or torn file proves nothing.
+function claimReceipt(dir: string, input: FactoryLaunchInput) {
+  const running = input.item.run?.running;
+  const claim = running?.claim ?? input;
+  const key = createHash("sha256").update(JSON.stringify([
+    input.backend, input.threadId, input.ownerProjectKey, input.step.id, input.step.kind,
+    claim.claimId, claim.projectKey, claim.worktreePath, claim.branch, claim.baseBranch,
+    claim.headOid, claim.baseOid, claim.policyKey, "planDigest" in claim ? claim.planDigest : undefined, Boolean(claim.approved),
+  ])).digest("hex");
+  const root = join(dir, "publication");
+  const path = join(root, key + ".settled");
+  const pending: FactoryLaunchResult = { status: "running", detail: "Waiting for confirmation of the original publication claim." };
+  const read = async (): Promise<FactoryLaunchResult> => {
+    try {
+      const saved = JSON.parse(await readFile(path, "utf8")) as { key: string; result: Completion };
+      const { result } = saved;
+      if (saved.key !== key || result.status !== "completed" || result.evidence.stepId !== input.step.id
+        || result.evidence.policyKey !== claim.policyKey || !result.evidence.headOid || !result.evidence.baseOid
+        || (input.step.kind === "open_pr" && (!result.prNumber || !result.prUrl
+          || result.evidence.headOid !== claim.headOid || result.evidence.baseOid !== claim.baseOid))) return pending;
+      return result;
+    } catch {
+      return pending;
+    }
+  };
+  return {
+    reconcile: async () => input.resume && running?.claim?.claimId === input.claimId && running.stepId === input.step.id
+      ? read() : pending,
+    settle: async (result: FactoryLaunchResult): Promise<FactoryLaunchResult> => {
+      if (result.status !== "completed") return result;
+      try {
+        await mkdir(root, { recursive: true, mode: 0o700 });
+        await writeFile(path, JSON.stringify({ key, result }), { flag: "wx", mode: 0o600, flush: true });
+        return result;
+      } catch {
+        return read();
+      }
+    },
+  };
+}
 
 export function createFactoryLaunchPublisher(ports: PublisherPorts) {
   const git = ports.git ?? defaultThreadGitRunner;
@@ -285,11 +351,13 @@ export function createFactoryLaunchPublisher(ports: PublisherPorts) {
   }
   return {
     advance(input: FactoryLaunchInput) {
+      const receipt = claimReceipt(ports.evidenceDir, input);
+      if ("reconcileOnly" in input && input.reconcileOnly === true) return receipt.reconcile();
       const key = JSON.stringify([input.claimId, input.backend, input.threadId, input.ownerProjectKey, input.step.id,
         input.branch, input.headOid, input.baseBranch, input.baseOid, input.policyKey, input.approved]);
       const pending = active.get(key);
       if (pending) return pending;
-      const next = execute(input).finally(() => active.delete(key));
+      const next = execute(input).then(receipt.settle).finally(() => active.delete(key));
       active.set(key, next);
       return next;
     },
