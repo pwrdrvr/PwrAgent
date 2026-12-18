@@ -25,11 +25,13 @@ function harness(count: number, groups: number, pause: (name: string) => Promise
   });
   const calls = { pins: 0, routes: 0, prompts: 0, projects: 0 };
   let grants = ["script_get", "script_run", "prompt_template_render", "routing_rule_test"];
+  const original = [...grants];
   let setup = 0;
   const host = {
     resolveAgentCallerExecutionMode: async () => { await pause("access"); return "full-access"; },
     getThreadAgentMetadata: async () => { await pause("metadata"); return {}; },
-    assignedAgents: { store: { tools: () => grants } },
+    assignedAgents: { store: { tools: (_: unknown, options?: { liveAssignment: boolean }) =>
+      options?.liveAssignment ? grants : original } },
     resolveThreadWorkspaceCwd: async () => { calls.projects++; await pause("workspace"); return "/work"; },
     promptTemplateOwner: async () => {
       calls.prompts++;

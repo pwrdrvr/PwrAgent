@@ -4,6 +4,7 @@ import type { ScriptAccessReport, ScriptOwner, ScriptTarget, ScriptWorkbenchApi,
 import { scriptConnectorGrant } from "@pwragent/shared/script-tools";
 import { Select } from "../../components/Select";
 import { useScriptRead } from "./useScriptRead";
+import { ScriptStepHistory } from "./ScriptStepHistory";
 import { changes, effects, fields, json, publication, type Detail, type Fields } from "./workbench-model";
 
 export type Session = { actor: ScriptOwner; api: ScriptWorkbenchApi };
@@ -143,6 +144,7 @@ export function Receipt({ record }: { record: ScriptRunRecord & { savedMicros?: 
     <small>{record.toolCallCount} tools · {record.decisionCallCount} decisions · {record.agentPromptCount} prompts</small>
     <code>{record.runId}</code>
     {record.parentRunId && <p>Parent run · {record.parentRunId}</p>}
+    <ScriptStepHistory steps={record.steps} />
     <p>Measured decisions {money(spend?.measuredMicros)} · Estimated decisions {money(spend?.estimatedMicros)}</p>
     <p>Estimated savings {money(record.savedMicros)} · Prompt cache savings {money(spend?.promptCacheSavedMicros)}</p>
     {record.error && <p role="alert">{record.error}</p>}

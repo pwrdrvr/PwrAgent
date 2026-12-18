@@ -358,7 +358,7 @@ export class WorkflowService {
       const saved = read();
       workflowCheck(args.setupRevision === saved.revision, "setup conflict. Refresh before previewing.");
       const { effective } = effectiveSetup(graph.setup ?? {}, saved.values);
-      const grants = () => this.host.assignedAgents?.store.tools(caller);
+      const grants = () => this.host.assignedAgents?.store.tools(caller, { liveAssignment: true });
       const initial = grants();
       const allowed = initial && new Set(initial);
       const plan = await previewWorkflowRun(graph, effective, caller, this.host, this.scripts, allowed);
@@ -849,7 +849,7 @@ export class WorkflowService {
             let prompt: string;
             try {
               if (node.template !== undefined) {
-                const allowed = this.host.assignedAgents?.store.tools(actor);
+                const allowed = this.host.assignedAgents?.store.tools(actor, { liveAssignment: true });
                 workflowCheck(!allowed || allowed.includes("prompt_template_render"), "prompt tool grant");
                 prompt = await service.render(node.template, { vars, record });
               } else {

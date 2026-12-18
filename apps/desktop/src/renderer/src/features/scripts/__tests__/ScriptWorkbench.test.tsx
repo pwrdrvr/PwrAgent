@@ -21,7 +21,7 @@ function mount(options: {
   noSdk?: boolean; digestOnly?: boolean; revoke?: string; connector?: boolean;
 } = {}) {
   const close = vi.fn();
-  const operations = ["script_get", "script_list", "script_run", "script_test", "script_upsert", "script_restore", "script_history"];
+  const operations = ["script_get", "script_list", "script_run", "script_runs", "script_test", "script_upsert", "script_restore", "script_history"];
   if (!options.noSdk) operations.push("script_sdk");
   let revoked = false;
   const selected = options.connector ? { ...item, capabilities: { tools: ["call_mcp_tool"], connectorGrants: [
@@ -36,6 +36,11 @@ function mount(options: {
       case "access": return { op: "access", access: { mode: "default", canShare: true, operations } };
       case "history": return { op: "history", items: [{ ...item, active: false }] };
       case "list": return { op: "list", items: [item] };
+      case "runs": return { op: "runs", items: [{
+        status: "succeeded", ...item, runId: "recorded", durationMs: 8, logs: [],
+        toolCallCount: 1, decisionCallCount: 0, agentPromptCount: 0,
+        steps: [{ kind: "agentTask", outcome: "failed", replayed: true, labelDigest: "d".repeat(64) }],
+      }] };
       case "get": return options.denied || revoked ? { op: "error", code: "denied", message: "Owner denied" }
         : { op: "get", item: selected, source, head: options.historical ? 3 : 2, quarantined: !!options.quarantine };
       case "sdk": return options.noSdk ? { op: "error", code: "denied", message: "No SDK" } : { op: "sdk", access: { mode: "default", tools: ["get_forge_status"], operations,
@@ -61,6 +66,16 @@ function mount(options: {
   render(<ScriptWorkbench desktopApi={{} as DesktopApi} api={api} pin={options.digestOnly ? { ...pin, version: undefined } : pin} close={close} />);
   return { close, api };
 }
+
+it("shows a caught and replayed step in the successful parent receipt", async () => {
+  mount();
+  await screen.findByRole("button", { name: "Edit" });
+  tab("Runs");
+  const steps = await screen.findByRole("group", { name: "Script steps" });
+  fireEvent.click(within(steps).getByText(/agentTask · Failed · Replayed/));
+  expect(within(steps).getByText("d".repeat(64))).toBeTruthy();
+  expect(screen.getByText(/succeeded · 8 ms/)).toBeTruthy();
+});
 
 it("carries all pin fields and never loads a source after an owner refusal", async () => {
   const { api } = mount({ denied: true });

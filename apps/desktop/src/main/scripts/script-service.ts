@@ -234,7 +234,7 @@ export class ScriptService {
     const { decisions, tools } = script.manifest.capabilities;
     if (capabilityFree && (!pin?.revision || Object.values(script.manifest.capabilities).some(value =>
       Array.isArray(value) ? value.length : !!value))) throw new Error("Message scripts must have no capabilities");
-    const grants = journal?.recovering ? this.host.assignedAgents?.store.tools(actor) : undefined;
+    const grants = journal?.recovering ? this.host.assignedAgents?.store.tools(actor, { liveAssignment: true }) : undefined;
     if (grants && ((decisions && !grants.includes("decisions_invoke"))
       || (script.manifest.capabilities.scripts && !grants.includes("script_run"))
       || tools?.some(name => !grants.includes(name)))) throw new ScriptToolError("CAPABILITY_DENIED");
