@@ -6,10 +6,11 @@ import { openParams } from "@pwragent/federation/pwf3-transport/subscriptions";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { Pwf3CollectionId as Id, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import type {
-  collections, collectionResponse, Lookup, Receipt, ReplayCursor, ThreadKey,
+import {
+  subscriptionChanges, type collections, type collectionResponse, type Lookup, type Receipt,
+  type ReplayCursor, type SubscriptionChange, type ThreadKey,
 } from "@pwragent/shared/contracts/pwf3-registry";
-import type { Infer } from "@pwragent/shared/contracts/pwf3-schema";
+import { encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import { historySegments, type HistoryWindow } from "../app-server/pwf3-history-projection";
@@ -27,7 +28,13 @@ type CollectionScope<K extends Collection> = {
 type Page<K extends Collection> = Infer<ReturnType<typeof collectionResponse<Infer<(typeof collections)[K]["item"]>>>>;
 type Terminal = { sessionId: string; lease: string };
 type Research = QueryResult<"research.readItem">;
+type Inbox = "operator" | "notifications";
+type ChangeTarget =
+  | { topic: Inbox; scope: { owner: string }; thread?: ThreadKey }
+  | { topic: "factory"; scope: { owner: string; projectKey: string } }
+  | { topic: "checkout"; scope: { owner: string; resourceId: string } };
 type Target =
+  | ChangeTarget
   | { topic: "thread"; scope: ThreadKey }
   | { topic: "collection"; scope: CollectionScope<Collection> }
   | { topic: "research"; scope: { runId: string } }
@@ -41,6 +48,8 @@ interface Options {
   // the specific projection changed by an owner-local notification.
   registry?: Pick<DesktopBackendRegistry, "onEvent">;
   // Include exact interest, thread visibility, caller namespace and live leases.
+  // For inbox changes, check target.thread visibility when present without
+  // requiring a live transcript. This runs on publication and again on replay.
   authorized: (viewer: string, target: Target) => boolean;
 }
 
@@ -76,8 +85,14 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
   function threadKey(domain: string, t: ThreadKey) {
     return JSON.stringify([domain, t.backend, t.threadId]);
   }
+  function changeKey(topic: "factory" | "checkout", id: string) {
+    return JSON.stringify([topic, id]);
+  }
   function dependency(target: Target) {
     if (target.topic === "thread") return threadKey("thread", target.scope);
+    if (target.topic === "operator" || target.topic === "notifications") return target.topic;
+    if (target.topic === "factory") return changeKey(target.topic, target.scope.projectKey);
+    if (target.topic === "checkout") return changeKey(target.topic, target.scope.resourceId);
     if (target.topic !== "collection") return;
     const { collectionId, scope } = target.scope;
     if (collectionId === Id.THREAD_TODOS && scope.kind === "thread") return threadKey("todo", scope.thread);
@@ -85,8 +100,9 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     if (collectionId === Id.PROJECT_DIRS && scope.kind === "roots") return "roots";
   }
 
-  function install<T>(viewer: string, interest: Target, signal: AbortSignal,
-    source: Pick<ReplayLog<unknown, unknown>, "current" | "follow">, emit: (value: T) => void) {
+  function install<T, U = unknown>(viewer: string, interest: Target, signal: AbortSignal,
+    source: Pick<ReplayLog<U, unknown>, "current" | "follow">, emit: (value: T) => void,
+    visible?: (event: U) => boolean) {
     signal.throwIfAborted();
     if (disposed) throw new Error("Desktop publisher is closed");
     const target = structuredClone(interest);
@@ -98,7 +114,7 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       follow(after, abort, ack, deliver, expired) {
         if (disposed || abort.aborted || !authorized(viewer, target)) return expired(source.current);
         return source.follow(after, abort, ack, update => {
-          if (!authorized(viewer, target)) return close();
+          if (!authorized(viewer, target) || (visible && !visible(update.event))) return close();
           return deliver(update);
         }, expired);
       },
@@ -217,35 +233,78 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     feeds.get(key(viewer, { topic: "thread", scope }))?.emit(value);
   }
 
+  function publish(viewer: string | undefined, topic: string, value: unknown) {
+    const viewers = interests.get(topic);
+    if (!viewers) return;
+    // Freeze the recipients before a projection can close or replace a feed.
+    const recipients = viewer === undefined
+      ? Array.from(viewers.values()).flatMap(bucket => [...bucket])
+      : [...(viewers.get(viewer) ?? [])];
+    for (const feed of recipients) {
+      try {
+        feed.emit(value);
+      } catch (error) {
+        if (viewer !== undefined) throw error;
+        // The failed projection has closed. Keep the owner bus running
+        // without logging viewer data or the underlying read error.
+        getMainLogger("pwragent:pwf3").warn("Closed a failed desktop subscription");
+      }
+    }
+  }
+
+  function changes(viewer: string, target: ChangeTarget, signal: AbortSignal) {
+    type Marker = SubscriptionChange[keyof SubscriptionChange];
+    const log = new ReplayLog<Marker, null>(null, () => null, 64);
+    const visible = (event: Marker) => !("thread" in event) || !event.thread
+      || ((target.topic === "operator" || target.topic === "notifications")
+        && authorized(viewer, { ...target, thread: event.thread }));
+    return install<Marker, Marker>(viewer, target, signal, log, event => {
+      if (!visible(event)) return;
+      // Validate before committing a cursor, including while disconnected.
+      encodeValue<Marker>(subscriptionChanges[target.topic], event);
+      log.append(event);
+    }, visible);
+  }
+
+  function operatorChanged(viewer: string | undefined, kind: SubscriptionChange["operator"]["kind"], thread?: ThreadKey) {
+    publish(viewer, "operator", { owner, kind, ...(thread && { thread }) });
+  }
+  function notificationsChanged(viewer: string | undefined, thread?: ThreadKey) {
+    publish(viewer, "notifications", { owner, kind: "updated", ...(thread && { thread }) });
+  }
+  function factoryChanged(viewer: string | undefined, projectKey: string, kind: SubscriptionChange["factory"]["kind"]) {
+    publish(viewer, changeKey("factory", projectKey), { owner, projectKey, kind });
+  }
+  function checkoutChanged(viewer: string | undefined, resourceId: string, kind: SubscriptionChange["checkout"]["kind"]) {
+    publish(viewer, changeKey("checkout", resourceId), { owner, resourceId, kind });
+  }
+
   function agent(event: AgentEvent, viewer?: string) {
     if (event.federationLocalOnly || event.federationTarget) return;
     const { method, params } = event.notification;
-    function notify(topic: string) {
-      const viewers = interests.get(topic);
-      if (!viewers) return;
-      // Freeze the recipients before a projection can close or replace a feed.
-      const recipients = viewer === undefined
-        ? Array.from(viewers.values()).flatMap(bucket => [...bucket])
-        : [...(viewers.get(viewer) ?? [])];
-      for (const feed of recipients) {
-        try {
-          feed.emit(event);
-        } catch (error) {
-          if (viewer !== undefined) throw error;
-          // The failed projection has closed. Keep the owner bus running
-          // without logging viewer data or the underlying read error.
-          getMainLogger("pwragent:pwf3").warn("Closed a failed desktop subscription", { method });
-        }
-      }
+    const notify = (topic: string) => publish(viewer, topic, event);
+    if (("federationTarget" in params && params.federationTarget)
+      || ("backend" in params && params.backend && params.backend !== event.backend)) return;
+    if (method === "factory/reviewCoverage/updated") {
+      if (typeof params.projectKey === "string") factoryChanged(viewer, params.projectKey, "prStates");
+      return;
+    }
+    const t = "threadId" in params && typeof params.threadId === "string"
+      ? { backend: event.backend, threadId: params.threadId } : undefined;
+    if (method === "thread/operatorRequests/changed" || method === "thread/operatorRequestDetails/changed") {
+      const { reason } = params;
+      if (reason !== "requests" && reason !== "questions" && reason !== "seen") return;
+      operatorChanged(viewer, reason, t);
+    } else if (method === "thread/operatorQuestions/changed") {
+      operatorChanged(viewer, "questions", t);
+    } else if (method === "agentNotifications/updated") {
+      notificationsChanged(viewer, t);
     }
     if (method === "navigation/directorySet/changed" || method === "navigation/directory/removed") {
       notify("roots");
       return;
     }
-    if (!("threadId" in params) || typeof params.threadId !== "string"
-      || ("federationTarget" in params && params.federationTarget)
-      || ("backend" in params && params.backend && params.backend !== event.backend)) return;
-    const t = { backend: event.backend, threadId: params.threadId };
+    if (!t) return;
     switch (method) {
       case "thread/todos/changed":
       case "thread/todoDetails/changed":
@@ -289,6 +348,8 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
       publishThread(viewer, scope, turn);
     },
     changed(viewer: string, scope: ThreadKey, domain: "operator" | "notifications" | "thread") {
+      if (domain === "operator") operatorChanged(viewer, "requests", scope);
+      if (domain === "notifications") notificationsChanged(viewer, scope);
       publishThread(viewer, scope, domain);
     },
     agent(viewer: string, event: AgentEvent) {
@@ -324,8 +385,24 @@ export function createDesktopEventPublisher({ owner, server, authorized, registr
     collectionChanged(viewer: string, request: CollectionScope<Collection>) {
       feeds.get(key(viewer, { topic: "collection", scope: request }))?.emit(undefined);
     },
-    // Factory and checkout have command subscriptions only. Re-read the
-    // authenticated receipt instead of broadcasting a project or machine.
+    operator(viewer: string, signal: AbortSignal) {
+      return changes(viewer, { topic: "operator", scope: { owner } }, signal);
+    },
+    notifications(viewer: string, signal: AbortSignal) {
+      return changes(viewer, { topic: "notifications", scope: { owner } }, signal);
+    },
+    factory(viewer: string, projectKey: string, signal: AbortSignal) {
+      return changes(viewer, { topic: "factory", scope: { owner, projectKey } }, signal);
+    },
+    checkout(viewer: string, resourceId: string, signal: AbortSignal) {
+      return changes(viewer, { topic: "checkout", scope: { owner, resourceId } }, signal);
+    },
+    // An owner bus change reaches all authorized viewers of that exact
+    // projection. A viewer-specific change must supply its caller namespace.
+    operatorChanged,
+    notificationsChanged,
+    factoryChanged,
+    checkoutChanged,
     command(viewer: string, lookup: Lookup, signal: AbortSignal, read: (viewer: string, lookup: Lookup) => Receipt) {
       signal.throwIfAborted();
       if (!viewer || viewer === owner || lookup.owner !== owner || !authorized(viewer, { topic: "command", scope: lookup })) {

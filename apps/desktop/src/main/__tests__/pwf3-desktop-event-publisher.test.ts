@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
@@ -19,7 +20,8 @@ function fixture(onAccess?: () => void) {
       return { caller: path[0], grants: 8191n };
     },
   });
-  const authorized = vi.fn((_viewer: string) => true);
+  type Authorized = Parameters<typeof createDesktopEventPublisher>[0]["authorized"];
+  const authorized = vi.fn<Authorized>(() => true);
   const publisher = createDesktopEventPublisher({ owner: "owner", server, authorized });
   async function watch(peer: string, topic: string, scope: unknown, resume: ReplayCursor) {
     const frames: Pwf3Frame[] = [];
@@ -422,5 +424,170 @@ it("refreshes only the affected exact row when setting and clearing a parent", (
   expect(child.cursor().seq).toBe(1n);
   publisher.agent("a", { backend, notification: { method: "thread/parent/cleared", params: { threadId } } });
   expect([child.cursor().seq, unrelated.cursor().seq, peer.cursor().seq]).toEqual([2n, 0n, 0n]);
+  publisher.dispose();
+});
+
+it("publishes owner changes without an open thread or active command", async () => {
+  const { publisher, watch, signal } = fixture();
+  const operator = publisher.operator("a", signal);
+  const notifications = publisher.notifications("a", signal);
+  const scope = { owner: "owner" };
+  const requests = await watch("a", "operator", scope, operator.cursor());
+  const notices = await watch("a", "notifications", scope, notifications.cursor());
+  publisher.agent("a", { backend: "codex", notification: {
+    method: "thread/operatorRequests/changed", params: { reason: "requests" },
+  } });
+  publisher.agent("a", { backend: "codex", notification: { method: "agentNotifications/updated", params: {} } });
+  expect(requests.batches()).toMatchObject([{ events: [{ ...scope, kind: "requests" }] }]);
+  expect(notices.batches()).toMatchObject([{ events: [{ ...scope, kind: "updated" }] }]);
+  publisher.dispose();
+});
+
+it("checks inbox visibility on owner bus delivery and after a replay race", async () => {
+  const { publisher, authorized, watch, signal } = fixture();
+  const operator = publisher.operator("a", signal);
+  const notices = publisher.notifications("a", signal);
+  const before = operator.cursor();
+  const scope = { owner: "owner" };
+  const changed = { backend: "codex", notification: {
+    method: "thread/operatorQuestions/changed", params: thread,
+  } } as const;
+  publisher.agent("a", { ...changed, federationLocalOnly: true });
+  publisher.agent("a", { ...changed, backend: "claude" });
+  expect(operator.cursor()).toEqual(before);
+  publisher.agent("a", changed);
+  expect(operator.cursor().seq).toBe(1n);
+  expect((await watch("a", "operator", scope, before)).batches()).toMatchObject([
+    { events: [{ owner: "owner", kind: "questions", thread }] },
+  ]);
+  authorized.mockImplementation((_, target) => !("thread" in target));
+  publisher.agent("a", changed);
+  publisher.notificationsChanged("a", thread);
+  expect([operator.cursor().seq, notices.cursor().seq]).toEqual([1n, 0n]);
+  const replay = await watch("a", "operator", scope, before);
+  expect(replay.types()).toEqual([SUB_ACK, SUB_RESET]);
+  publisher.dispose();
+});
+
+it.each(["factory", "checkout"] as const)("isolates %s by caller and target, expiring only revoked interest", async topic => {
+  const { publisher, authorized, watch, signal } = fixture();
+  const factory = topic === "factory";
+  const scope = { owner: "owner", ...(factory ? { projectKey: "p" } : { resourceId: "p" }) };
+  const emit = () => factory ? publisher.factoryChanged("a", "p", "policies") : publisher.checkoutChanged("a", "p", "status");
+  const feed = publisher[topic]("a", "p", signal);
+  const before = feed.cursor();
+  expect((await watch("stranger", topic, scope, before)).types()).toEqual([SUB_RESET]);
+  expect((await watch("a", topic, { ...scope, owner: "foreign" }, before)).types()).toEqual([SUB_RESET]);
+  emit();
+  const live = await watch("a", topic, scope, before);
+  expect(live.batches()).toMatchObject([{ baseSeq: 0n, newSeq: 1n, events: [
+    { ...scope, kind: factory ? "policies" : "status" },
+  ] }]);
+  authorized.mockReturnValue(false);
+  expect(() => publisher[topic]("b", "p", signal)).toThrow();
+  emit();
+  expect(live.types()).toEqual([SUB_ACK, EVENT_BATCH, SUB_RESET]);
+  expect(feed.cursor().seq).toBe(1n);
+  authorized.mockReturnValue(true);
+  publisher[topic]("a", "p", signal);
+  expect((await watch("a", topic, scope, before)).types()).toEqual([SUB_RESET]);
+  publisher.dispose();
+});
+
+it("routes owner bus changes and resource callbacks only to the affected project or resource", () => {
+  let notify!: (event: import("@pwragent/shared/contracts/agent").AgentEvent) => void;
+  const authorized = vi.fn(() => true);
+  const publisher = createDesktopEventPublisher({
+    owner: "owner", authorized,
+    server: new NativeSubscriptionServer({ localId: "owner", authorize: () => undefined }),
+    registry: { onEvent(listener) { notify = listener; return () => {}; } },
+  });
+  const { signal } = new AbortController();
+  const feeds = ["a", "b"].map(viewer => ({
+    project: publisher.factory(viewer, "p", signal),
+    resource: publisher.checkout(viewer, "p", signal),
+  }));
+  for (let i = 0; i < 32; i++) {
+    publisher.factory("a", String(i), signal);
+    publisher.checkout("a", String(i), signal);
+    if (![7, 15, 31].includes(i)) continue;
+    authorized.mockClear();
+    notify({ backend: "codex", notification: {
+      method: "factory/reviewCoverage/updated", params: { projectKey: "p", prKey: "k", prNumber: 1 },
+    } });
+    expect(authorized).toHaveBeenCalledTimes(2);
+    publisher.checkoutChanged(undefined, "p", "discovery");
+    expect(authorized).toHaveBeenCalledTimes(4);
+  }
+  for (const { project, resource } of feeds) {
+    expect([project.cursor().seq, resource.cursor().seq]).toEqual([3n, 3n]);
+  }
+  publisher.dispose();
+});
+
+it("wakes only the matching live caller and projection across mixed changes and removals", () => {
+  const step = fc.record({
+    index: fc.integer({ min: 0, max: 11 }),
+    remove: fc.boolean(),
+  });
+  fc.assert(fc.property(fc.array(step, { minLength: 1, maxLength: 20, size: "max" }), steps => {
+    const { publisher, authorized, signal } = fixture();
+    function interests(viewer: string) {
+      return [
+        [publisher.operator(viewer, signal), () => publisher.operatorChanged(viewer, "seen")],
+        [publisher.notifications(viewer, signal), () => publisher.notificationsChanged(viewer)],
+        ...["x", "y"].flatMap(key => [
+          [publisher.factory(viewer, key, signal), () => publisher.factoryChanged(viewer, key, "items")],
+          [publisher.checkout(viewer, key, signal), () => publisher.checkoutChanged(viewer, key, "status")],
+        ] as const),
+      ] as const;
+    }
+    const entries = [...interests("a"), ...interests("b")];
+    const expected = entries.map(() => 0n);
+    const closed = new Set<number>();
+    try {
+      for (const { index, remove } of steps) {
+        const [feed, emit] = entries[index];
+        if (remove) {
+          closed.add(index);
+          feed.close();
+        }
+        authorized.mockClear();
+        emit();
+        expect(authorized).toHaveBeenCalledTimes(closed.has(index) ? 0 : 1);
+        if (!closed.has(index)) expected[index]++;
+      }
+      expect(entries.map(([feed]) => feed.cursor().seq)).toEqual(expected);
+    } finally {
+      publisher.dispose();
+    }
+  }), { numRuns: 20 });
+});
+
+it("resets an expired change cursor and synchronously detaches a cancelled source", async () => {
+  const { publisher, watch } = fixture();
+  const abort = new AbortController();
+  const scope = { owner: "owner", resourceId: "cpu" };
+  const feed = publisher.checkout("a", "cpu", abort.signal);
+  const before = feed.cursor();
+  for (let i = 0; i < 65; i++) publisher.checkoutChanged("a", "cpu", "status");
+  expect((await watch("a", "checkout", scope, before)).types()).toEqual([SUB_RESET]);
+  const live = await watch("a", "checkout", scope, feed.cursor());
+  abort.abort();
+  publisher.checkoutChanged("a", "cpu", "discovery");
+  expect(live.types()).toEqual([SUB_ACK, SUB_RESET]);
+  expect(feed.cursor().seq).toBe(65n);
+  publisher.dispose();
+});
+
+it("rejects malformed owner markers before committing a replay cursor", () => {
+  const { publisher, signal } = fixture();
+  const feed = publisher.operator("a", signal);
+  const before = feed.cursor();
+  publisher.agent("a", { backend: "codex", notification: {
+    method: "thread/operatorRequests/changed", params: { threadId: "t", requestId: "r", reason: "other" },
+  } });
+  expect(() => publisher.operatorChanged("a", "requests", { ...thread, threadId: "x".repeat(513) })).toThrow();
+  expect(feed.cursor()).toEqual(before);
   publisher.dispose();
 });
