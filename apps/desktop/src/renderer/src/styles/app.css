@@ -19657,7 +19657,7 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 .guided-setup__body .cloudflare-setup { padding: 0; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
 .guided-setup__body .cloudflare-setup > .settings-pending { white-space: normal; }
 .cloudflare-setup__advanced { padding: 12px 0; border-top: 1px solid var(--border-subtle); }
-.cloudflare-setup__advanced summary { font-weight: 500; cursor: pointer; }
+.cloudflare-setup__advanced summary { font-weight: var(--font-weight-medium); cursor: pointer; }
 .cloudflare-setup__advanced[open] > summary { margin-bottom: 14px; }
 .connect-host {
   display: flex;
@@ -19674,7 +19674,7 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
   border: 0;
   background: transparent;
   color: var(--text-primary);
-  font: 500 13px var(--font-mono);
+  font: var(--font-weight-medium) 13px var(--font-mono);
   outline: none;
 }
 .connect-host__suffix {
@@ -19683,7 +19683,7 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
   overflow-wrap: anywhere;
   border-left: 1px solid var(--border-subtle);
   color: var(--text-secondary);
-  font: 500 13px var(--font-mono);
+  font: var(--font-weight-medium) 13px var(--font-mono);
 }
 
 .cloudflare-setup {
