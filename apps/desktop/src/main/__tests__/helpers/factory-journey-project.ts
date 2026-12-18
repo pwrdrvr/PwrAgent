@@ -10,6 +10,24 @@ import { factoryModelPlan, operatorProjectSetup, type FactorySetupOwnerPorts } f
 import { DesktopConfigStore } from "../../settings/config-store/desktop-config-store";
 import { DurableConfigSnapshotStore } from "../../storage/durable-config-snapshot-store";
 import type { StateDb } from "../../state/state-db";
+import { runOwnedTextCommand } from "../../owned-text-command";
+
+const checks = new Map([
+  ["test", ["check.cjs"]], ["lint", ["--check", "count.cjs"]], ["typecheck", ["--check", "check.cjs"]],
+  ["lint:boundaries", ["--check", "count.cjs"]], ["build", ["build.cjs"]],
+]);
+
+// Vitest deliberately excludes personal package-manager shims. Execute the same
+// five fixture scripts directly with the suite's Node and the real process owner.
+export async function runJourneyCheck(cwd: string, command: string[], signal?: AbortSignal) {
+  const args = checks.get(command[0]!);
+  if (!args || command.length !== 1) throw new Error("Unexpected verify command");
+  const output = await runOwnedTextCommand({
+    jobName: "Factory fixture", launch: { command: process.execPath, args, env: {} },
+    cwd, signal, timeout: 10_000, maxBuffer: 64 * 1024,
+  });
+  return { exitCode: 0, ...output };
+}
 
 // No global Git settings, external hosts, operator keys, or provider settings.
 export function journeyRepository(root: string, topics: string[]) {
@@ -34,10 +52,9 @@ export function journeyRepository(root: string, topics: string[]) {
     git(cwd, "commit", "-S", "-m", title);
     return git(cwd, "rev-parse", "HEAD");
   };
-  writeFileSync(join(project, "package.json"), JSON.stringify({ private: true, scripts: {
-    test: "node check.cjs", lint: "node --check count.cjs", typecheck: "node --check check.cjs",
-    "lint:boundaries": "node --check count.cjs", build: "node -e \"require('./count.cjs')\"",
-  } }));
+  const scripts = Object.fromEntries([...checks].map(([name, args]) => [name, "node " + args.join(" ")]));
+  writeFileSync(join(project, "package.json"), JSON.stringify({ private: true, scripts }));
+  writeFileSync(join(project, "build.cjs"), "require('./count.cjs')\n");
   writeFileSync(join(project, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\nimporters:\n  .: {}\n");
   writeFileSync(join(project, "check.cjs"), [
     "const count = require('./count.cjs')",
@@ -45,8 +62,8 @@ export function journeyRepository(root: string, topics: string[]) {
     "assert.equal(count(0, 3), 0, 'empty stock')",
     "assert.equal(count(4, 3), 2, 'partial box')",
   ].join("\n"));
-  const correct = "module.exports = (n, size) => Math.ceil(n / size)\n";
-  writeFileSync(join(project, "count.cjs"), correct);
+  const correct = "module.exports = (n, size = 3) => Math.ceil(n / size)\n";
+  writeFileSync(join(project, "count.cjs"), "module.exports = (n, size) => Math.ceil(n / size)\n");
   const base = commit(project, "Count boxes");
   git(project, "remote", "add", "origin", remote);
   git(project, "push", "origin", "main");
@@ -59,7 +76,10 @@ export function journeyRepository(root: string, topics: string[]) {
       return commit(worktreePath, title);
     };
     const check = () => execFileSync(process.execPath, ["check.cjs"], { cwd: worktreePath, stdio: "pipe" });
-    const head = save("module.exports = (n, size) => n === 0 ? 1 : Math.floor(n / size)\n", "Round boxes");
+    // Keep a real change after both seeded defects are repaired. An empty diff
+    // would correctly block Verify and could never produce a ready PR.
+    writeFileSync(join(worktreePath, "check.cjs"), "\nassert.equal(count(3), 1, 'default size')\n", { flag: "a" });
+    const head = save("module.exports = (n, size = 3) => n === 0 ? 1 : Math.floor(n / size)\n", "Default to three items per box");
     return { threadId, worktreePath, head, save, check, correct };
   });
   return { root, projectKey: "directory:" + project, branches, base, remote, git };
@@ -87,7 +107,7 @@ export function journeySetup(root: string, projectKey: string, base: string, top
       localOnly: false, localThreadRefs: refs, config: settings.read("factory"),
       modelPlan: models => factoryModelPlan(models, [{
         kind: "codex", available: true, account: { accountId: state.accountId, planType: "pro" },
-        launchpadOptions: { models: [{ id: "coder" }] },
+        launchpadOptions: { models: [{ id: "gpt-6.1-terra", reasoningEfforts: ["medium"] }] },
       }], { model: "jev-1.14", accountRevision: "test-account-v1" }),
     }),
     saveAssignment: async (key, assignment, expectedFactoryRevision, operatorTracking) => {
@@ -122,7 +142,7 @@ export function journeySetup(root: string, projectKey: string, base: string, top
         ...current.assignment, openPrAuthority: "auto_ready",
         automation: { ...resolveFactoryProjectAutomation(), mode: "live", spendUsd: 10, jevMaxUsd: 0.02, turnMaxUsd,
           repairAuthority: "auto_push", mergeAuthority,
-          models: { investigation: "coder", review: "coder", repair: "coder", decision: "jev-1.14" } },
+          models: { investigation: "gpt-6.1-terra", review: "gpt-6.1-terra", repair: "gpt-6.1-terra", decision: "jev-1.14" } },
       };
       const request = { projectKey, expectedRevision: current.revision, assignment, tracked: true, reattestCosts: true };
       const preview = await operatorProjectSetup(owner, { ...request, action: "preview" });

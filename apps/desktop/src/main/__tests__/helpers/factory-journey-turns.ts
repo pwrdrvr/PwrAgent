@@ -14,11 +14,12 @@ export function journeyTurns(branches: Branch[], events: string[], exhausted?: s
   const messages = new Map<string, string>();
   const reviews = new Map<string, Result>();
   const turns: Pick<LaunchReviewPorts, "startTurn" | "readTurn" | "startReview" | "readReview"> = {
-    async startTurn(input, { model, prompt, repair }) {
+    async startTurn(input, { model, reasoningEffort, prompt, repair }) {
       const { threadId, worktreePath } = input;
       const branch = branches.find(item => item.threadId === threadId)!;
       expect(worktreePath).toBe(branch.worktreePath);
-      expect(model).toBe("coder");
+      expect(model).toBe("gpt-6.1-terra");
+      expect(reasoningEffort).toBe("medium");
       for (const name of FACTORY_PR_LATE_SKILLS) expect(prompt).toContain(name);
       const role = repair ? "repair" : "investigate";
       const turnId = role + "-" + messages.size;
@@ -28,7 +29,7 @@ export function journeyTurns(branches: Branch[], events: string[], exhausted?: s
       const regressions: { name: string; red: string; green: string }[] = [];
       if (!repair) {
         expect(branch.check).toThrow(/empty stock/);
-        branch.head = branch.save("module.exports = (n, size) => Math.floor(n / size)\n", "Handle empty stock");
+        branch.head = branch.save("module.exports = (n, size = 3) => Math.floor(n / size)\n", "Handle empty stock");
         expect(branch.check).toThrow(/partial box/);
         commits.push(branch.head);
         regressions.push({ name: "empty", red: "1", green: "0" });
@@ -45,6 +46,8 @@ export function journeyTurns(branches: Branch[], events: string[], exhausted?: s
         const item = review.items[0]!;
         item.status = "addressed";
         item.resolution = { actor: "agent", at: Date.now(), note: "Rounding verified through " + branch.head };
+        review.resolution = item.resolution;
+        review.updatedAt = review.fixedThroughAt = item.resolution.at;
         verified.push(item.id);
       }
       messages.set(turnId, "FACTORY_EVIDENCE " + JSON.stringify({
@@ -58,7 +61,8 @@ export function journeyTurns(branches: Branch[], events: string[], exhausted?: s
     async startReview(input, request) {
       const { threadId, backend, branch, headOid, worktreePath, baseOid } = input;
       events.push(threadId + ":review");
-      expect(request).toMatchObject({ threadId, backend, cwd: worktreePath, model: "coder", afterReview: "auto-fix",
+      expect(request).toMatchObject({ threadId, backend, cwd: worktreePath, model: "gpt-6.1-terra", afterReview: "auto-fix",
+        reasoningEffort: "medium", reviewBackend: backend,
         runMode: "pwragent-sub-agent", target: { type: "baseBranch", branch: baseOid } });
       const turnId = "review-" + threadId;
       const review: ThreadReview = {
@@ -68,7 +72,7 @@ export function journeyTurns(branches: Branch[], events: string[], exhausted?: s
       };
       const entry = {
         type: "review", id: review.sourceKey, review: "Review", turn: { id: turnId, status: "completed" },
-        reviewer: { backend, model: "coder" },
+        reviewer: { backend, model: "gpt-6.1-terra", reasoningEffort: "medium" },
         context: { workspacePath: worktreePath, gitBranch: branch, baseBranch: baseOid, headCommit: headOid, baseCommit: baseOid },
         output: { overall_correctness: "patch is incorrect", overall_explanation: "Partial boxes are lost", findings: [{}] },
       } as AppServerThreadReviewEntry;

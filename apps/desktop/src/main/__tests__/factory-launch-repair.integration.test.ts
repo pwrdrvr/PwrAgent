@@ -5,12 +5,13 @@ import { pushFactoryLaunchHead } from "../factory-launch-git";
 import { createFactoryLaunchRecovery } from "../factory-launch-recovery";
 import { createRecoveryClassifier } from "../factory-recovery-classifier";
 import { factoryLaunchAuthority } from "../factory/factory-launch-authority";
+import { factoryLaunchChecks } from "../factory/factory-launch-checks";
 import { createFactoryLaunchVerify } from "../factory/factory-launch-verify";
 import { createOpenAIDecisionsAgentToolsHandler } from "../openai-decisions/openai-decisions-runtime";
 import { createFactoryRecoveryStorage } from "../storage/factory-recovery-storage";
 import { StateDb } from "../state/state-db";
-import { journeyRepository, journeySetup } from "./helpers/factory-journey-project";
-import { fixture } from "./helpers/factory-recovery";
+import { journeyRepository, journeySetup, runJourneyCheck } from "./helpers/factory-journey-project";
+import { forge } from "./helpers/factory-recovery";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 it.each(["transient", "regression", "shared"] as const)(
@@ -48,23 +49,27 @@ it.each(["transient", "regression", "shared"] as const)(
         hasDecisionApiKey: async () => true, hasOpenAIDecisionsApiKey: async () => false,
       };
       const decisions = createOpenAIDecisionsAgentToolsHandler({ settings, recordUsageLines: async () => {} });
-      const verifier = createFactoryLaunchVerify({ evidenceDir: join(tempDir, "evidence") });
-      const f = fixture();
-      f.set(cause);
+      const verifier = createFactoryLaunchVerify({ evidenceDir: join(tempDir, "evidence"), checks: {
+        ...factoryLaunchChecks, run: runJourneyCheck,
+      } });
+      const f = forge(cause === "regression" ? "AssertionError: empty stock" : undefined, { head: branch.head, base });
+      if (cause === "shared") f.base.conclusion = "failure";
       const event = {
         ...f.event, projectKey, threadRef: setup.refs[0]!, threadId: branch.threadId,
         pr: { ...f.event.pr, headSha: branch.head, baseSha: base, headRefName: branch.threadId },
       };
       const attempts: string[] = [];
+      const verificationErrors: string[] = [];
       const active = () => createFactoryLaunchRecovery({
         ...f.deps, store: createFactoryRecoveryStorage(db), directory: async () => cwd,
         readAutomation: owner.readAutomation, reserveSpend: owner.reserveSpend,
         classify: createRecoveryClassifier(decisions, settings, owner.reserveSpend),
-        repair: async (actor, worktree, _evidence, coder, authorize) => {
+        repair: async (actor, worktree, _evidence, coder, authorize, admitRecovery) => {
+          await admitRecovery();
           await authorize();
           expect(actor.threadId).toBe(branch.threadId);
           expect(worktree).toBe(cwd);
-          expect(coder).toBe("coder");
+          expect(coder).toBe("gpt-6.1-terra");
           attempts.push("repair");
           expect(branch.check).toThrow(/empty stock/);
           const candidate = branch.save(branch.correct, "Count all boxes after CI regression");
@@ -72,7 +77,10 @@ it.each(["transient", "regression", "shared"] as const)(
           return candidate;
         },
         verify: async input => {
-          const result = await verifier.verifyRecovery(input);
+          const result = await verifier.verifyRecovery(input).catch((error: unknown) => {
+            verificationErrors.push(String(error));
+            throw error;
+          });
           expect(result.verification?.commands.map(row => row.exitCode)).toEqual([0, 0, 0, 0, 0]);
           attempts.push("checked");
         },
@@ -84,10 +92,19 @@ it.each(["transient", "regression", "shared"] as const)(
       });
       const first = active();
       const record = await first.handle(event);
+      expect.assert(record);
       const reopened = active();
       await reopened.handle(event);
       expect(fetcher).toHaveBeenCalledTimes(cause === "shared" ? 0 : 1);
-      expect(f.effects.filter(value => value === "retry")).toHaveLength(cause === "transient" ? 1 : 0);
+      if (cause === "transient") {
+        expect((await reopened.observe(event))?.phase).toBe("retry");
+        f.head.attempt = 2;
+        f.head.conclusion = "success";
+        expect((await reopened.observe(event))?.phase).toBe("passed");
+        await active().handle(event);
+      }
+      expect(f.posts).toEqual(cause === "transient" ? ["POST repos/example/test/actions/runs/1/rerun-failed-jobs"] : []);
+      expect(verificationErrors).toEqual([]);
       expect(attempts).toEqual(cause === "regression" ? ["repair", "checked", "push"] : []);
       const remoteHead = git(remote, "rev-parse", "refs/heads/topic");
       expect(remoteHead).toBe(cause === "regression" ? record.candidate : branch.head);

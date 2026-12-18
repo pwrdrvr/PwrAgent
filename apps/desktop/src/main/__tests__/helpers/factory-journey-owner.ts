@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { expect } from "vitest";
+import { runJourneyCheck } from "./factory-journey-project";
 import { FACTORY_PR_LATE_SKILLS } from "@pwragent/shared/factory-workflow";
 import { SqliteFactoryLaunchSpendStore } from "@pwragent/sqlite-storage/factory-launch-spend-store";
 import { SqliteFactoryWorkflowRunStore } from "@pwragent/sqlite-storage/factory-workflow-run-store";
@@ -48,11 +49,11 @@ export function journeyOwner(
     const verification = createFactoryLaunchVerify({
       evidenceDir, checks: {
         ...factoryLaunchChecks,
-        async run(cwd, args) {
+        async run(cwd, args, signal) {
           const branch = branches.find(item => item.worktreePath === cwd)!;
           events.push(branch.threadId + ":" + args[0]);
           if (options.failCheck === branch.threadId) return { exitCode: 1, stdout: "", stderr: "seeded test failure" };
-          return factoryLaunchChecks.run(cwd, args);
+          return runJourneyCheck(cwd, args, signal);
         },
       },
     });

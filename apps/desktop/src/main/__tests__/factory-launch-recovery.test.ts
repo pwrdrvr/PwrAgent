@@ -7,7 +7,7 @@ import { createRecoveryClassifier } from "../factory-recovery-classifier";
 import { OpenAIDecisionsService } from "../openai-decisions/openai-decisions-service";
 import { RecoveryTurnAdmissions } from "../app-server/recovery-turn-admissions";
 import { ForgeCiClient } from "../pr-status/forge-ci-client";
-import { fixture } from "./helpers/factory-recovery";
+import { fixture, forge } from "./helpers/factory-recovery";
 import { createFactoryLaunchRecovery } from "../factory-launch-recovery";
 import { createFactoryRecoveryStorage } from "../storage/factory-recovery-storage";
 import { createRecoveryCi } from "../factory-recovery-ci";
@@ -133,35 +133,6 @@ it.each(["transient", "regression", "priced", "conflict"] as const)("budgets the
     vi.unstubAllEnvs();
   }
 });
-
-function forge(message = "The runner has received a shutdown signal") {
-  const f = fixture();
-  const head = { id: 1, workflowId: 10, pullRequests: [{ number: 1, headSha: f.event.pr.headSha,
-    headRef: "topic", baseSha: f.event.pr.baseSha, baseRef: "main" }], name: "CI", status: "completed", conclusion: "failure", attempt: 1, event: "pull_request",
-    branch: "topic", headSha: f.event.pr.headSha };
-  const base = { ...head, id: 2, pullRequests: [], branch: "main", headSha: f.event.pr.baseSha, conclusion: "success", event: "push" };
-  const jobs = [{ id: 11, name: "Lint", runId: 1, conclusion: "failure", failedSteps: [{ name: "install" }] }];
-  const baseJobs = [{ ...jobs[0]!, id: 12, runId: 2, conclusion: "success" }];
-  const posts: string[] = [];
-  const reads: string[] = [];
-  f.deps.ci = createRecoveryCi({
-    execute: async (name, _repo, args) => {
-      reads.push(name + "/" + (args.runId ?? args.branch ?? ""));
-      if (name === "list_ci_runs") return { runs: [args.headSha ? head : base], nextPage: null };
-      if (name === "get_ci_run") return args.runId === 1 ? { run: head, jobs, failedJobs: jobs }
-        : { run: base, jobs: baseJobs.map(j => ({ ...j, conclusion: base.conclusion })) };
-      if (name === "get_commit_checks") return { failedChecks: [{ id: 11, kind: "check_run" }] };
-      if (name === "read_ci_job_log") return { log: { text: message } };
-      throw new Error(name);
-    },
-    requestGithub: async (_repo, req) => {
-      await req.prepareDispatch!();
-      req.beforeDispatch?.();
-      posts.push(req.method + " " + req.path);
-    },
-  });
-  return { ...f, head, base, baseJobs, posts, reads };
-}
 
 it("retries only failed jobs and dependents, then reads a new attempt on that exact head", async () => {
   const f = forge();
