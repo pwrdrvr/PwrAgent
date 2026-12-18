@@ -16,6 +16,7 @@ import { SettingsField, SettingsPendingIndicator, SettingsSection, useFocusSetti
 
 type Props = {
   api?: DesktopApi;
+  edgePolicyRevision?: number;
   phones?: (enabled: boolean, checking: boolean) => ReactNode;
   onPair?: () => void;
   listenPort: string;
@@ -145,6 +146,8 @@ export function CloudflareSetup(props: Props) {
   const [gate, setGate] = useState<CloudflareFederationGate>("service-token");
   const [savedDraft, setSavedDraft] = useState("");
   const operationGeneration = useRef(0);
+  const clientFlow = useRef<HTMLDivElement>(null);
+  const refreshedPolicy = useRef(0);
 
   useEffect(() => {
     let active = true;
@@ -181,6 +184,28 @@ export function CloudflareSetup(props: Props) {
   const oauth = effectiveGate === "oauth";
   const emails = parseEmails(emailsText);
   const disabled = Boolean(listenerBusy) || Boolean(busy) || !api?.configureFederationCloudflare;
+  const loaded = Boolean(status);
+  // A manual policy save changes the client even on a dual-mode computer.
+  // Refresh just that side without reloading a gateway draft or relying on
+  // the published-gateway poll, which doesn't run on client-only profiles.
+  useEffect(() => {
+    const revision = props.edgePolicyRevision;
+    const configure = api?.configureFederationCloudflare;
+    if (!revision || revision === refreshedPolicy.current || !loaded || disabled || !configure) return;
+    let active = true;
+    void configure({ action: "status" }).then(({ signIn, clientConnection }) => {
+      if (!active) return;
+      refreshedPolicy.current = revision;
+      setStatus(current => current && { ...current, signIn, clientConnection });
+      if (signIn || clientConnection) {
+        setTab("client");
+        requestAnimationFrame(() => clientFlow.current?.scrollIntoView?.({ block: "nearest" }));
+      }
+    }).catch((err: unknown) => {
+      if (active) setError({ message: errorText(err, "Could not refresh Cloudflare sign-in.") });
+    });
+    return () => { active = false; };
+  }, [api, disabled, loaded, props.edgePolicyRevision]);
   const created = Boolean(status?.hostname);
   // Guided discovery can select a different scope from the manual draft.
   // Locked fields and all token actions must use the saved gateway together.
@@ -890,7 +915,7 @@ export function CloudflareSetup(props: Props) {
       </> : <>
         {/* Once this profile is a client, lead with whether it is connected; the
             first-time import steps are what it did once, not what it needs now. */}
-        {connection || status?.signIn ? <div className="automation-funnel cloudflare-setup__funnel">
+        {connection || status?.signIn ? <div ref={clientFlow} className="automation-funnel cloudflare-setup__funnel">
           {connection ? <AutomationStage verb="Status" title="Connection"
             progress={{ state: connection.state === "connected" ? "done" : "current", label: CONNECTION_LABEL[connection.state] }}>
             <div className="cloudflare-setup__endpoint"><code>{connection.endpoint}</code></div>

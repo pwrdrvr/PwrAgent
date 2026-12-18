@@ -111,6 +111,7 @@ function FederationReach() {
 
 export function FederationSettings(props: FederationSettingsProps) {
   const pairPhone = useRef<(() => void) | null>(null);
+  const [edgePolicyRevision, setEdgePolicyRevision] = useState(0);
   const [health, setHealth] = useState<FederationHealthStatus>();
   const [diagnosticEvents, setDiagnosticEvents] = useState<
     FederationDiagnosticEvent[]
@@ -588,6 +589,7 @@ export function FederationSettings(props: FederationSettingsProps) {
         onWriteConfig: props.onWriteConfig,
       });
       edgePolicy.discard();
+      setEdgePolicyRevision(revision => revision + 1);
       await props.onSettingsChanged();
       await loadHealth();
       return true;
@@ -1033,6 +1035,7 @@ export function FederationSettings(props: FederationSettingsProps) {
           form folded inside it for endpoints configured by hand. Two sibling
           sections both titled "Cloudflare" read as a duplicate. */}
       <CloudflareSetup
+        edgePolicyRevision={edgePolicyRevision}
         phones={(enabled, checking) => <ConnectSetup api={props.desktopApi} enabled={enabled} checking={checking} pairRef={pairPhone} />}
         onPair={() => pairPhone.current?.()}
         api={props.desktopApi}
