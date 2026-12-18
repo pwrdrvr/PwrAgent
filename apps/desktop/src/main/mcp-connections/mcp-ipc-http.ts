@@ -132,7 +132,9 @@ async function openRelay(path: string, executable: string, signal: AbortSignal):
       const socket = new RelaySocket(child);
       resolveSocket(socket);
     };
-    child.stderr.on("data", (bytes: Buffer) => { detail = (detail + bytes.toString()).slice(0, 1024); });
+    child.stderr.setEncoding("utf8").on("data", (text: string) => {
+      detail = (detail + text).slice(0, 1024);
+    });
     child.once("error", failed);
     // The process can exit before Node delivers its final stderr bytes.
     child.once("close", closed);

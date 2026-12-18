@@ -1,3 +1,4 @@
+import { PassThrough } from "node:stream";
 import type { QuitBlockerItem } from "../../shared/quit-blockers";
 import { createQuitManager, type QuitManagerDependencies } from "../shell/quit-manager";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -186,7 +187,7 @@ describe("createQuitManager", () => {
     const spawned: string[][] = [];
     setLinuxPackageSpawnForTests((file, args) => {
       spawned.push([file, ...args]);
-      const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+      const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
       // pkexec exits 126 when the password dialog is dismissed.
       setImmediate(() => child.emit("close", authorized ? 0 : 126, null));
       return child as never;

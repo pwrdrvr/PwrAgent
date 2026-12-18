@@ -1,3 +1,4 @@
+import { writeDiagnostic } from "./fixtures/diagnostic-pipes";
 import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
@@ -100,12 +101,12 @@ describe("ACP Settings environment", () => {
     });
     const request = transport.request("initialize");
     await vi.waitFor(() => expect(child.writes).toHaveLength(1));
-    child.stderr.write(`401 Unauthorized: key ${SECRET.slice(0, 10)}`);
-    child.stderr.write(`${SECRET.slice(10)} was rejected\n`);
+    const reason = writeDiagnostic(child.stderr, `401 Unauthorized: é雪🚧 https://user:pass@example.org key ${SECRET}`);
     child.exitCode = 1;
     child.emit("close", 1, null);
     const error = await request.then(() => undefined, (failure: unknown) => failure);
-    expect(String(error)).toContain("401 Unauthorized");
+    expect(String(error)).toContain(reason.replace("user:pass", "***").replace(SECRET, "[redacted]"));
+    expect(String(error)).not.toContain("user:pass");
     expect(String(error)).not.toContain(SECRET);
   });
 });

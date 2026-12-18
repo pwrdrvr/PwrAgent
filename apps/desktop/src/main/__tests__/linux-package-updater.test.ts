@@ -1,3 +1,5 @@
+import { interleaveDiagnostics } from "./fixtures/diagnostic-pipes";
+import { PassThrough } from "node:stream";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -12,14 +14,14 @@ import {
 
 const pkexec = { runningAsRoot: false, sudo: "pkexec", appName: "PwrAgent" };
 
-type FakeChild = EventEmitter & { stdout: EventEmitter; stderr: EventEmitter };
+type FakeChild = EventEmitter & { stdout: PassThrough; stderr: PassThrough };
 
 function useFakeSpawn(): { spawned: Array<{ file: string; args: string[]; shell: boolean }>; child: () => FakeChild } {
   const spawned: Array<{ file: string; args: string[]; shell: boolean }> = [];
   let latest: FakeChild | undefined;
   setLinuxPackageSpawnForTests((file, args, options) => {
     spawned.push({ file, args, shell: options.shell });
-    latest = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+    latest = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
     return latest as never;
   });
   return {
@@ -96,6 +98,17 @@ describe("runElevatedPackageCommand", () => {
       { phase: "waiting-for-package-manager", holder: { pid: 1243062, name: "unattended-upgr" } },
       { phase: "installing" },
     ]);
+  });
+
+  it("decodes interleaved UTF-8 independently before reporting an installer error", async () => {
+    const fake = useFakeSpawn();
+    const running = runElevatedPackageCommand({
+      command: debInstallCommand("/p.deb"), elevation: pkexec, env: {}, onPhase: () => {},
+    });
+    const child = fake.child();
+    const detail = interleaveDiagnostics(child.stdout, child.stderr);
+    child.emit("close", 100, null);
+    await expect(running).resolves.toEqual({ ok: false, message: `The package manager exited with code 100: ${detail}` });
   });
 
   it("stays authorizing when pkexec refuses on stderr", async () => {

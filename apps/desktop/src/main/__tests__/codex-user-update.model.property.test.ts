@@ -1,3 +1,4 @@
+import { PassThrough } from "node:stream";
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
 import fc from "fast-check";
@@ -131,8 +132,6 @@ async function replay({ install, initial, ignoresTerm, npmFound, targetReadsLag,
   const spawnedFor: Array<{ command: string; install: InstallKind; npmFound: boolean; behind: boolean }> = [];
   const spawn: SpawnCodexUpdate = () => {
     const child = new EventEmitter() as FakeChild;
-    const stream = (): EventEmitter & { destroy: () => void } =>
-      Object.assign(new EventEmitter(), { destroy: () => undefined });
     // SIGKILL always ends it; SIGTERM only when the scenario says so.
     const kill = (signal?: NodeJS.Signals): boolean => {
       if (child.finished || (ignoresTerm && signal !== "SIGKILL")) return true;
@@ -143,7 +142,7 @@ async function replay({ install, initial, ignoresTerm, npmFound, targetReadsLag,
       }, 0);
       return true;
     };
-    Object.assign(child, { stdout: stream(), stderr: stream(), kill, finished: false });
+    Object.assign(child, { stdout: new PassThrough(), stderr: new PassThrough(), kill, finished: false });
     children.push(child);
     // Recorded, not asserted here: the runner turns a throwing spawn into a
     // failed run, which would swallow the assertion.

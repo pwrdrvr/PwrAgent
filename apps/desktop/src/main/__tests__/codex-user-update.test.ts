@@ -1,3 +1,4 @@
+import { interleaveDiagnostics } from "./fixtures/diagnostic-pipes";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -180,6 +181,22 @@ function fakeSpawn(result: { code: number | null; output?: string; error?: Error
 }
 
 describe("runCodexUpdateProcess", () => {
+  it("decodes interleaved UTF-8 independently before trimming the diagnostic tail", async () => {
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const child = Object.assign(new EventEmitter(), { stdout, stderr });
+    const running = runCodexUpdateProcess(
+      { file: "fixture", args: [], env: {} },
+      { env: {}, spawn: () => child as unknown as ChildProcess },
+    );
+    const prefix = "x".repeat(4096);
+    stdout.write(prefix);
+    const detail = interleaveDiagnostics(stdout, stderr);
+    child.emit("close", 1, null);
+    expect((await running).outputTail).toBe((prefix + detail).slice(-4096));
+    expect(stdout.destroyed && stderr.destroyed).toBe(true);
+  });
+
   it("applies the invocation's variables over the spawn environment and keeps the output tail", async () => {
     const { spawn, calls } = fakeSpawn({ code: 0, output: "upgraded codex 0.173.0\n" });
     const result = await runCodexUpdateProcess(

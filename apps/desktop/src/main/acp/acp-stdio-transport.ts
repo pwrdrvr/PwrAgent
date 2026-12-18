@@ -888,8 +888,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
       if (!this.stopped) this.messageHandler(line);
     });
     let stderrPreview = "";
-    stderr.on("data", (chunk: Buffer | string) => {
-      const text = String(chunk);
+    stderr.setEncoding("utf8").on("data", (text: string) => {
       const preview = appendStderrPreview(stderrPreview, text);
       stderrPreview = this.providerEnvOverlay?.redact(preview) ?? preview;
     });
