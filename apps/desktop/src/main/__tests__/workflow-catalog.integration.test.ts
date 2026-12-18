@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import path from "node:path";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
 import type { WorkflowEventEndpoint } from "@pwragent/shared/workflow-event-catalog";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
@@ -45,26 +45,39 @@ async function post(pair: WorkflowEventEndpoint, id: string, data: unknown = sam
   return response.status;
 }
 
+function openCatalog(dbPath: string, tempDir: string, allowed = () => true) {
+  const db = StateDb.open(dbPath);
+  const store = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), []);
+  const host = {
+    resolveAgentCallerExecutionMode: async () => allowed() ? "full-access" : "read-only",
+    getThreadAgentMetadata: async () => ({}),
+    callScriptTool: vi.fn(async () => ({ redirectedToTodo: true })),
+  } as unknown as DesktopBackendRegistry;
+  const owner = new WorkflowService(host, async () => ({ state: "satisfied" }), () => false, String, store, {} as ScriptService);
+  owner.start({ available: () => true, changed: () => {}, eventsEnabled: () => true });
+  const router = resolveAgentToolCatalogs({ workflowHandler: owner.handle }).find(c => c.id === "automation_inspection")!.router;
+  const call = (tool: string, args: Record<string, unknown>) => router.handleMcpToolCall({ ...actor, tool, args });
+  const endpoint = (action: string, as = actor) => owner.desktop({
+    operation: "workflow_event_endpoint", actor: as, args: { action },
+  }) as Promise<WorkflowEventEndpoint>;
+  return { store, host, call, owner, endpoint, close: () => { owner.stop(); db.close(); } };
+}
+
+function fixture() {
+  const { dbPath, tempDir } = createTempStateDb("catalog-owner-");
+  const app = openCatalog(dbPath, tempDir);
+  onTestFinished(() => {
+    app.close();
+    removeTempStateDbDir(tempDir);
+  });
+  return app;
+}
+
 it("pairs only on desktop, tests through MCP, claims once through loopback and keeps replay fences after restart", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const { dbPath, tempDir } = createTempStateDb("workflow-signed-");
   let permitted = true;
-  const open = () => {
-    const db = StateDb.open(dbPath);
-    const store = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), []);
-    const host = {
-      resolveAgentCallerExecutionMode: async () => permitted ? "full-access" : "read-only",
-      getThreadAgentMetadata: async () => ({}),
-    } as unknown as DesktopBackendRegistry;
-    const owner = new WorkflowService(host, async () => ({ state: "satisfied" }), () => false, String, store, {} as ScriptService);
-    owner.start({ available: () => true, changed: () => {}, eventsEnabled: () => true });
-    const router = resolveAgentToolCatalogs({ workflowHandler: owner.handle }).find(c => c.id === "automation_inspection")!.router;
-    const call = (tool: string, args: Record<string, unknown>) => router.handleMcpToolCall({ ...actor, tool, args });
-    const endpoint = (action: string, as = actor) => owner.desktop({
-      operation: "workflow_event_endpoint", actor: as, args: { action },
-    }) as Promise<WorkflowEventEndpoint>;
-    return { store, call, owner, endpoint, close: () => { owner.stop(); db.close(); } };
-  };
+  const open = () => openCatalog(dbPath, tempDir, () => permitted);
   let app = open();
   const runs = () => app.store.runs(actor).runs;
   const bind = { ...ref, action: "bind_events", revision: 0, triggers: [rule, { ...rule, match: {}, cooldownMs: 0 }] };
@@ -133,6 +146,9 @@ it("pairs only on desktop, tests through MCP, claims once through loopback and k
     expect(prior.structuredContent).toMatchObject({ revision: 4, priorTriggersVersion: 1,
       priorTriggers: [{ enabled: false }, { enabled: false }] });
     expect(prior.structuredContent).not.toHaveProperty("triggers");
+    const reads = vi.spyOn(app.store, "read");
+    expect(app.store.setup.read(actor, ref.slug, 2).revision).toBe(4);
+    expect(reads).toHaveBeenCalledOnce();
   } finally {
     app.close();
     vi.unstubAllEnvs();
@@ -159,4 +175,73 @@ it("disable wins over a pairing request still awaiting the Agent permission chec
   } finally {
     owner.stop();
   }
+});
+
+it("returns forbidden if the sender rotates during delivery authorization", async () => {
+  const { host, endpoint, store } = fixture();
+  const pair = await endpoint("rotate");
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  vi.spyOn(host, "getThreadAgentMetadata").mockImplementationOnce(async () => {
+    entered.resolve();
+    await resume.promise;
+    return {} as NonNullable<Awaited<ReturnType<DesktopBackendRegistry["getThreadAgentMetadata"]>>>;
+  });
+  const request = post(pair, "old-key");
+  await entered.promise;
+  try {
+    await endpoint("rotate");
+  } finally {
+    resume.resolve();
+  }
+  expect(await request).toBe(403);
+  expect(store.runs(actor).runs).toHaveLength(0);
+});
+
+it("keeps separate cooldowns per filter while treating equivalent header alternatives as the same rule", async () => {
+  const { endpoint, call, store } = fixture();
+  const pair = await endpoint("rotate");
+  const closed = { ...rule, headers: { "X-Event": "closed" } };
+  const other = { ...sample, headers: { "x-event": "closed" } };
+  await call("workflow_upsert", { graph });
+  const bind = { ...ref, action: "bind_events", revision: 0, triggers: [rule, closed] };
+  expect((await call("workflow_setup", bind)).isError).toBeFalsy();
+  expect(await post(pair, "first")).toBe(202);
+  expect(await post(pair, "second", other)).toBe(202);
+  await vi.waitFor(() => expect(store.runs(actor).runs).toMatchObject([{ exit: "done" }, { exit: "done" }]));
+  await post(pair, "third");
+  await post(pair, "fourth", other);
+  expect(store.runs(actor).runs).toHaveLength(2);
+  const equivalent = { ...rule, filter: { headers: { "x-event": ["opened"] } } } as Record<string, unknown>;
+  delete equivalent.headers;
+  expect((await call("workflow_setup", { ...bind, revision: 1, triggers: [equivalent] })).isError).toBeFalsy();
+  await post(pair, "fifth");
+  expect(store.runs(actor).runs).toHaveLength(2);
+  const body = { ...rule, match: {}, filter: { body: { "issue.label": ["bug"] } } };
+  expect((await call("workflow_setup", { ...bind, revision: 2, triggers: [body] })).isError).toBeFalsy();
+  await post(pair, "sixth");
+  expect(store.runs(actor).runs).toHaveLength(2);
+});
+
+it("routes a real handoff transition through the Agent's rule and maps its committed status exactly once", async () => {
+  const { call, store, host } = fixture();
+  await call("workflow_upsert", { graph: { ...graph, inputs: { issue: "string" },
+    nodes: [{ ...graph.nodes[0], value: "redirected_to_todo" }] } });
+  const bind = async (revision: number, changed: string[]) => {
+    const triggers = [{ kind: "event", eventName: "swarm:task.updated", match: { changed },
+      mapping: { issue: "after.status" }, input: {}, enabled: true, cooldownMs: 60000 }];
+    expect((await call("workflow_setup", { ...ref, action: "bind_events", revision, triggers })).isError).toBeFalsy();
+  };
+  await bind(0, ["status"]);
+  const start = (stepId: string) => call("workflow_task_start", { stepId, task: "fixture", timeoutMs: 5000 });
+  const first = await start("first");
+  expect(first.structuredContent).toMatchObject({ status: "redirected_to_todo" });
+  expect((await start("first")).structuredContent).toEqual(first.structuredContent);
+  expect(host.callScriptTool).toHaveBeenCalledOnce();
+  await vi.waitFor(() => expect(store.runs(actor).runs).toMatchObject([{ source: "event", exit: "done" }]));
+  await bind(1, ["status", "status"]);
+  expect((await start("second")).isError).toBeFalsy();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(host.callScriptTool).toHaveBeenCalledTimes(2);
+  expect(store.runs(actor).runs).toHaveLength(1);
 });

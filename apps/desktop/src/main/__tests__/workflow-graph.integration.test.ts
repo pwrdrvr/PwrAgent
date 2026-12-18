@@ -280,7 +280,15 @@ it("runs both starters from MCP through real BB-2 scripts, BB-3 rendering and si
     expect((await call("workflow_cancel", { runId: restartedId })).isError).toBeFalsy();
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(store.runs(actor, restartedId).runs[0]?.status).toBe("waiting");
-    expect((await call("workflow_runs", { runId: restartedId })).isError).toBeFalsy();
+    const setup = { slug: "timer", version: 1, revision: 0 };
+    const dry = await measureSqliteWrites(async () => {
+      await service.desktop({ operation: "workflow_setup", actor, args: {
+        ...setup, action: "preview", sample: { eventName: "webhook", payload: {} }, triggers: [],
+      } });
+    });
+    expectSqliteWriteBudget({ scenario: "workflow-catalog-preview", note: "Desktop preview of an unsaved rule and sample", writes: dry.writes });
+    expect(store.runs(actor, restartedId).runs[0]?.status).toBe("waiting");
+    expect((await call("workflow_setup", { ...setup, action: "patch", values: {} })).isError).toBeFalsy();
     expect(store.runs(actor, restartedId).runs[0]?.status).toBe("failed");
     expect(store.recover(() => false)).toEqual([]);
     mode = "default";

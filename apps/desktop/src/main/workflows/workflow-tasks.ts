@@ -59,7 +59,7 @@ export class WorkflowTasks {
       changed = true;
       admitted?.();
     });
-    if (changed && entry.kind !== "action" && entry.status !== next.status) this.onTransition?.(next, entry.status);
+    if (changed && next.kind !== "action" && entry.status !== next.status) this.onTransition?.(next, entry.status);
     return next;
   }
 

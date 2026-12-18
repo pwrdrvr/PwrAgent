@@ -363,7 +363,7 @@ export function workflowSummary(run: WorkflowRun): WorkflowSummary {
   const leaf = run.frames.at(-1)!;
   return { id, slug, version, count, micros, status, exit, error, ...(run.completion ? { completion: run.completion } : {}),
     prKey: run.forge?.prKey ?? run.prKey, source: run.source, setupRevision: run.setupRevision, retryOf: run.retryOf, retryFrom: run.retryFrom,
-    failedStepRetry: run.failedStepRetry, node: leaf.node,
+    failedStepRetry: run.source === "event" ? undefined : run.failedStepRetry, node: leaf.node,
     ...(run.frames.length > 1 && { rootNode: run.frames[0]!.node }),
     activeChild: run.frames.length > 1 ? { slug: leaf.slug, version: leaf.version, node: leaf.node } : undefined };
 }
@@ -395,6 +395,7 @@ export class WorkflowEngine {
   }
 
   private retryPolicy(run: WorkflowRun & { forge?: { event: string } }) {
+    if (run.source === "event") return { entry: false, step: false };
     const leaf = run.frames.at(-1)!;
     const node = this.index(leaf).nodes.get(leaf.node);
     // The incident owner alone holds the transient checkout and push grant.

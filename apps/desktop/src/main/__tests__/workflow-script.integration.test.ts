@@ -3,6 +3,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { WorkflowEngine, workflowSummary } from "@pwragent/owner-core/workflow-graph-engine";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
 import { AGENT_NOTIFICATION_LIMITS_DEFAULT } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import type { ScriptCapabilities } from "@pwragent/shared/scripts";
@@ -645,7 +646,7 @@ it("reuses the exact handoff across argument reordering but rejects a different 
 });
 
 it("dispatches an exact no-capability message pin after reopen and denies a pin with a tool grant before execution", async () => {
-  const { call, publish, reopen, forge, discover } = fixture();
+  const { call, publish, reopen, forge, discover, current } = fixture();
   const safe = await publish("export default function(ctx) { return { ok: ctx.input.text === 'inspect fixture' }; }", {});
   const denied = await publish("export default async function(ctx) { return ctx.tools.get_forge_status({ branch: 'main' }); }",
     await discover());
@@ -671,7 +672,11 @@ it("dispatches an exact no-capability message pin after reopen and denies a pin 
     };
     await call("workflow_upsert", { graph });
     await call("workflow_setup", { ...ref, action: "bind_events", revision: 0,
-      triggers: [{ ...event, kind: "inbound_message", input: {}, enabled: true }] });
+      triggers: [
+        { ...event, kind: "inbound_message", input: {}, enabled: true },
+        { kind: "event", eventName: "app.row.created", match: { appId: "A" }, enabled: true,
+          input: {}, mapping: { text: "after.text" } },
+      ] });
   }
   const owner = await listen();
   await owner.schedules.inbound({ ...event, text: "inspect fixture", id: "inbound" }, () => true);
@@ -679,6 +684,35 @@ it("dispatches an exact no-capability message pin after reopen and denies a pin 
     expect(await call("workflow_runs", { slug: "safe" })).toMatchObject({ runs: [{ status: "succeeded", exit: "verified" }] });
     expect(await call("workflow_runs", { slug: "denied" })).toMatchObject({ runs: [{ status: "failed" }] });
   }, { timeout: 4000 });
+  const send = (id: string) => owner.publishEvent(actor, "app.row.created", id, {
+    appId: "A", model: "requests", id, after: { text: "inspect fixture" },
+  });
+  const check = (count: number) => vi.waitFor(() => {
+    for (const name of ["safe", "denied"]) {
+      const runs = current().store.runs(actor, undefined, name).runs.filter(run => run.source === "event");
+      expect(runs).toHaveLength(count);
+      for (const run of runs) {
+        expect(run).toMatchObject(name === "safe" ? { status: "succeeded", exit: "verified" } : { status: "failed" });
+      }
+    }
+  }, { timeout: 4000 });
+  await send("live");
+  await check(1);
+  // Exit after admission but before the first step. Reopen the real
+  // checkpoints and exercise the recovery engine's independent policy.
+  const drive = vi.spyOn(WorkflowEngine.prototype, "drive").mockImplementation(async run => workflowSummary(run));
+  try {
+    await send("restart");
+    expect(drive).toHaveBeenCalledTimes(2);
+  } finally {
+    drive.mockRestore();
+  }
+  const next = await reopen();
+  const { store } = current();
+  const recover = store.recover.bind(store);
+  vi.spyOn(store, "recover").mockImplementationOnce((_, report) => recover(() => false, report));
+  next.start({ available: () => true, changed: () => {} });
+  await check(2);
   expect(forge).not.toHaveBeenCalled();
 });
 

@@ -80,6 +80,10 @@ function bounded(value: unknown, depth = 0) {
   }
 }
 
+function elementType(key: string) {
+  return key === "pull_requests" ? "number" : "string";
+}
+
 const types = ["string", "boolean", "number", "array", "object"];
 
 export function checkCatalogRule(rule: WorkflowData, graph: WorkflowGraph) {
@@ -88,8 +92,11 @@ export function checkCatalogRule(rule: WorkflowData, graph: WorkflowGraph) {
   const custom = name === "webhook";
   const row = name.startsWith("app.row.");
   const allowed = ["where"];
-  if (name.startsWith("github.")) allowed.push("repo", "label", "assignee");
-  if (name.startsWith("jira.") || name.startsWith("azure-devops.")) allowed.push("project", "status", "assignee", "label");
+  if (catalog.repo) allowed.push("repo");
+  if (catalog.project) allowed.push("project");
+  if (catalog.status && name !== "swarm:task.updated") allowed.push("status");
+  if (catalog.labels || catalog.label) allowed.push("label");
+  if (catalog.assignees || catalog.assignee || catalog.assigned_to) allowed.push("assignee");
   if (row) allowed.push("appId", "model");
   if (row || name === "swarm:task.updated") allowed.push("changed");
   const match = workflowObject(rule.match === undefined ? {} : rule.match, allowed);
@@ -119,10 +126,18 @@ export function checkCatalogRule(rule: WorkflowData, graph: WorkflowGraph) {
     }
     const path = mapping[key];
     workflowCheck(!Object.hasOwn(input, key) && typeof path === "string" && validWorkflowEventPath(path), "event mapping");
-    const root = path.split(".")[0]!;
-    const nested = path.includes(".") && (catalog[root] === "object" || catalog[root] === "array");
-    workflowCheck(custom ? !Object.hasOwn(schema, path) || schema[path] === type : nested || catalog[path] === type,
-      "event mapping type for " + key);
+    const [root, index, child] = path.split(".");
+    const field = catalog[root!];
+    let compatible = field === type;
+    if (custom) {
+      compatible = !Object.hasOwn(schema, path) || schema[path] === type;
+    } else if (index !== undefined) {
+      // Only row and task objects have dynamic contents. Catalog arrays
+      // are homogeneous and their indexed elements are always scalar.
+      compatible = field === "object" || (field === "array" && child === undefined
+        && /^(0|[1-9]\d{0,4})$/.test(index) && Number(index) < 65536 && type === elementType(root!));
+    }
+    workflowCheck(compatible, "event mapping type for " + key);
   }
   bounded(rule);
 }
@@ -158,7 +173,7 @@ export function eventSample(raw: unknown): WorkflowEventSample {
     for (const [key, value] of Object.entries(payload)) {
       workflowTypedValue(value, fields[key]);
       if (Array.isArray(value)) {
-        workflowCheck(value.every(item => key === "pull_requests" ? Number.isSafeInteger(item) : text(item)), "event array");
+        workflowCheck(value.every(item => elementType(key) === "number" ? Number.isSafeInteger(item) : text(item)), "event array");
       }
       if (required.includes(key) && typeof value === "string" && key !== "text" && key !== "comment") {
         workflowCheck(!!value.trim(), "empty event field");

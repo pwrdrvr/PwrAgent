@@ -273,22 +273,28 @@ export class WorkflowService {
     if (!this.catalogEnabled()) return;
     workflowCheck(eventName === "swarm:task.updated" || eventName.startsWith("app.row."), "owner event");
     const [event] = deliveries({ eventName, payload }, id);
-    await this.receiveEvent(actor, event!, () => this.catalogEnabled());
+    // Owner notifications already have an authenticated origin. Resolve
+    // Agent permissions only for matching waits or a candidate admission.
+    await this.deliverEvent(actor, event!, () => this.catalogEnabled());
   }
 
   private async receiveEvent(actor: WorkflowActor, event: WorkflowEventDelivery, current: () => boolean) {
     await this.authorize(actor);
-    if (!current()) return;
+    if (current()) await this.deliverEvent(actor, event, current);
+  }
+
+  private async deliverEvent(actor: WorkflowActor, event: WorkflowEventDelivery, current: () => boolean) {
     const { eventName, fingerprint } = event;
-    await this.eventWaits(actor, event, current);
-    if (!current()) return;
     const selector = workflowEventKey({ kind: "event", eventName, enabled: true, input: {} });
-    await this.dispatchEvents(selector, fingerprint, current, Date.now, actor, undefined, event);
+    const rows = this.store.setup.eventCandidates(selector, actor);
+    await this.eventWaits(actor, event, current);
+    if (!rows.length || !current()) return;
+    await this.dispatchEvents(selector, fingerprint, current, Date.now, actor, undefined, event, rows);
   }
 
   private async dispatchEvents(selector: string, fingerprint: string, enabled: () => boolean,
-    clock: () => number, source?: WorkflowActor, message?: WorkflowInbound, event?: WorkflowEventDelivery) {
-    const rows = this.store.setup.eventCandidates(selector, source);
+    clock: () => number, source?: WorkflowActor, message?: WorkflowInbound, event?: WorkflowEventDelivery,
+    rows = this.store.setup.eventCandidates(selector, source)) {
     let failed = false;
     for (const row of rows) {
       try {

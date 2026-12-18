@@ -1,5 +1,6 @@
 import { createHmac } from "node:crypto";
 import { verifiedEvents } from "../workflows/workflow-event-endpoint";
+import { workflowSummary, type WorkflowRun } from "@pwragent/owner-core/workflow-graph-engine";
 import { expect, it } from "vitest";
 import type { WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import { catalogMatches, eventSample, testEvent } from "../workflows/workflow-event-match";
@@ -115,4 +116,48 @@ it("binds the raw UTF-8 bytes, timestamp and id with a five-minute skew bound", 
   expect(check(0, { "webhook-id": "another" })).toBeUndefined();
   expect(check(0, { "webhook-timestamp": String(now - 1) })).toBeUndefined();
   expect(check(0, { "webhook-signature": undefined })).toBeUndefined();
+});
+
+it("keeps Jira block boundaries, hard breaks and inline mentions in the mapped comment", () => {
+  const paragraph = (...content: unknown[]) => ({ type: "paragraph", content });
+  const text = (value: string) => ({ type: "text", text: value });
+  const [comment] = deliveries({ provider: "jira", payload: {
+    webhookEvent: "comment_created", issue: { key: "QA-1", fields: {} },
+    comment: { id: "1", body: { type: "doc", content: [
+      paragraph(text("deploy"), text("!")), paragraph(text("now"), { type: "hardBreak" },
+        { type: "mention", attrs: { text: "@Rita" } }, { type: "emoji", attrs: { shortName: ":wave:" } }),
+    ] } },
+  } }, "jira");
+  expect(comment!.payload.comment).toBe("deploy!\nnow\n@Rita:wave:");
+});
+
+it("only allows filter shortcuts backed by this event's projection", () => {
+  for (const [eventName, match] of [
+    ["github.check_suite.completed", { label: "bug" }], ["github.check_suite.completed", { assignee: "sam" }],
+    ["azure-devops.work_item.assigned", { label: "bug" }], ["azure-devops.work_item.commented", { label: "bug" }],
+    ["azure-devops.work_item.commented", { assignee: "sam" }],
+  ]) expect(() => eventRules([{ ...rule, eventName, match, mapping: {}, input: { issue: 3 } }], graph, availability)).toThrow();
+  expect(eventRules([{ ...rule, eventName: "azure-devops.work_item.assigned", match: { assignee: "sam" },
+    mapping: { issue: "id" } }], graph, availability)).toHaveLength(1);
+});
+
+it("type checks indexed catalog values without excluding unstructured row objects", () => {
+  const bind = (issue: string) => eventRules([{ ...rule, mapping: { issue } }], graph, availability);
+  for (const path of ["labels.0", "assignees.1", "labels.01", "labels.0.id", "labels.length"]) {
+    expect(() => bind(path)).toThrow();
+  }
+  expect(eventRules([{ ...rule, eventName: "github.check_suite.completed", mapping: { issue: "pull_requests.0" } }],
+    graph, availability)).toHaveLength(1);
+  expect(eventRules([{ ...rule, eventName: "app.row.created", match: { appId: "A" }, mapping: { issue: "after.number" } }],
+    graph, availability)).toHaveLength(1);
+});
+
+it("never offers manual retry of a failed event step, even from a replayable checkpoint", () => {
+  const run: WorkflowRun = {
+    actor: { backend: "codex", threadId: "a", turnId: "t" }, status: "failed", revision: 2, id: "run",
+    frames: [{ slug: "triage", version: 1, node: "check", input: "input", outputs: {}, trail: [], cycles: {}, count: 1, micros: 0 }],
+    count: 1, micros: 0, source: "event", failedStepRetry: true,
+  };
+  expect(workflowSummary(run).failedStepRetry).toBeFalsy();
+  expect(workflowSummary({ ...run, source: "manual" }).failedStepRetry).toBe(true);
 });

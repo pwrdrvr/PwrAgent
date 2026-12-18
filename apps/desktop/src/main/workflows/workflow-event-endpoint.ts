@@ -139,10 +139,11 @@ export class WorkflowEventEndpoints {
         try {
           await this.receive(route.actor, event, current);
         } catch {
-          return res.writeHead(503).end();
+          return res.writeHead(current() ? 503 : 403).end();
         }
       }
-      return res.writeHead(202).end();
+      // The last authorization, wait or admission can span a rotation.
+      return res.writeHead(current() ? 202 : 403).end();
     } finally {
       this.pending--;
     }

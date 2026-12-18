@@ -97,8 +97,18 @@ function commentText(value: unknown, depth = 0): string {
   if (typeof value === "string") return value;
   const node = workflowObject(value);
   if (typeof node.text === "string") return node.text;
+  if (node.type === "hardBreak") return "\n";
+  if (node.type === "rule") return "";
+  if (node.type === "mention" || node.type === "emoji" || node.type === "inlineCard" || node.type === "status") {
+    const attrs = record(node.attrs);
+    const label = attrs.text ?? attrs.shortName ?? attrs.url ?? attrs.id;
+    workflowCheck(typeof label === "string", "Jira inline content");
+    return label;
+  }
+  if (node.type === "paragraph" && node.content === undefined) return "";
   workflowCheck(Array.isArray(node.content), "Jira content");
-  return node.content.map(child => commentText(child, depth + 1)).join("");
+  const inline = node.type === "paragraph" || node.type === "heading" || node.type === "codeBlock";
+  return node.content.map(child => commentText(child, depth + 1)).join(inline ? "" : "\n");
 }
 
 function jira(body: WorkflowData) {

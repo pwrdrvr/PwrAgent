@@ -81,7 +81,7 @@ it("never admits after revocation across wait and authorization awaits, even on 
     }), {
       numRuns: dstRunCount(8),
       // Disable after a wait check and before admission's metadata read.
-      examples: [[fc.schedulerFor([2, 4, 1, 6, 5, 8, 3, 9, 7]), true, 0]],
+      examples: [[fc.schedulerFor([2, 4, 1, 6, 3, 5, 7]), true, 0]],
     });
 });
 
@@ -120,5 +120,50 @@ it("publishes each committed task transition once, including detached failure", 
     expect(observations).toEqual(["dispatching/running", "running/failed"]);
   } finally {
     tasks.stop();
+  }
+});
+
+it("does not publish a task status when an agent turn was skipped before admission", async () => {
+  const { store } = workflowJournal();
+  const updates: string[] = [];
+  const result = { skipped: true };
+  store.read = () => ({ value: result });
+  const tasks = new WorkflowTasks(store, {} as DesktopBackendRegistry, async () => {}, async () => {}, Date.now,
+    entry => updates.push(entry.status));
+  const run = tasks.wrap(actor, undefined, async () => result);
+  try {
+    const origin = { runId: "r", slug: "test", nodeId: "worker", iteration: 1, itemIndex: 0, version: 1 };
+    const now = Date.now();
+    const step = { node: "worker", slug: "test", version: 1, seq: 1, status: "running" as const, journaled: true as const,
+      started: now, deadline: now + 5000, micros: 0 };
+    const receipt = { units: 0, tokens: 0, estimatedMicros: 0, measuredMicros: 0 };
+    expect(await run({ type: "agent_turn", prompt: "skip", selection: { worker: { kind: "unassigned" } }, costUsd: 1 },
+      {}, new AbortController().signal, () => {}, step, origin, () => {}, receipt)).toEqual(result);
+    expect(receipt).not.toHaveProperty("taskId");
+    expect(updates).toEqual([]);
+  } finally {
+    tasks.stop();
+  }
+});
+
+it("does no Agent lookups for unobserved task changes and one indexed lookup per update", async () => {
+  let queries = 0;
+  let lookups = 0;
+  const store = {
+    recover: () => [], pendingTasks: () => [],
+    setup: { eventCandidates: () => { queries++; return []; } },
+  } as unknown as WorkflowGraphStore;
+  const host = {
+    resolveAgentCallerExecutionMode: async () => { lookups++; return "full-access"; },
+    getThreadAgentMetadata: async () => { lookups++; return {}; },
+  } as unknown as DesktopBackendRegistry;
+  const owner = new WorkflowService(host, async () => ({ state: "waiting" }), () => false, String, store, {} as ScriptService);
+  owner.start({ available: () => true, changed: () => {} });
+  try {
+    for (let i = 0; i < 16; i++) await owner.publishEvent(actor, name, "id" + i, payload);
+    expect(queries).toBe(16);
+    expect(lookups).toBe(0);
+  } finally {
+    owner.stop();
   }
 });

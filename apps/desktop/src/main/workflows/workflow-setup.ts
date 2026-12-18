@@ -137,7 +137,9 @@ export function configureWorkflow(
   const version = workflowNumber(args.version);
   const graph = loadedGraph ?? store.get(slug, version);
   const schema = graph.setup ?? {};
-  const saved = store.setup.read(actor, slug, version);
+  const saved = store.setup.read(actor, slug, version, {
+    priorTriggers: args.action === "read" || args.action === "preview" || args.action === "validate",
+  });
   // Old profiles have no Agent or project selection. Seed editable values on
   // first setup only. Neither reading TOML nor resetting a setup arms a trigger.
   let source: WorkflowPreview["legacy"];
@@ -258,5 +260,5 @@ export function configureWorkflow(
   const pause = action === "pause_all" || action === "bind" && !next.binding?.enabled && saved.activeVersion === version;
   store.setup.commit(actor, slug, next, pause ? "pause" : updatingEvents ? "patch" : String(action), Date.now());
   changed();
-  return describe(store.setup.read(actor, slug, version));
+  return describe(store.setup.read(actor, slug, version, { priorTriggers: true }));
 }

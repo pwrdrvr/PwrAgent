@@ -9,17 +9,31 @@ import { workflowEventKey, type WorkflowEventRule } from "@pwragent/shared/workf
 import type { StateDb } from "./state-db";
 
 function filterKey(rule: WorkflowCatalogRule) {
-  const alternatives = (value: unknown) => Array.isArray(value) ? [...new Set(value.map(canonicalJson))].sort() : [canonicalJson(value)];
-  const headers = Object.entries(rule.filter?.headers ?? {}).map(([key, value]) => [key.toLowerCase(), alternatives(value)]);
-  const body = Object.entries(rule.filter?.body ?? {}).map(([key, value]) => [key, alternatives(value)]);
-  const match = { ...rule.match };
+  // Both spellings constrain the same delivery. A scalar AND a
+  // matching list narrows to the scalar. Preserve exact arrays in where.
+  function conditions(exact: Record<string, unknown> | undefined,
+    alternatives: Record<string, unknown> | undefined, foldCase: boolean) {
+    const result: Record<string, string[]> = Object.create(null);
+    const name = (key: string) => foldCase ? key.toLowerCase() : key;
+    for (const [key, value] of Object.entries(exact ?? {})) {
+      result[name(key)] = [canonicalJson(value)];
+    }
+    for (const [key, value] of Object.entries(alternatives ?? {})) {
+      const field = name(key);
+      const values = Array.isArray(value) ? value : [value];
+      const accepted = [...new Set(values.map(canonicalJson))].sort();
+      result[field] = result[field]?.filter(item => accepted.includes(item)) ?? accepted;
+    }
+    return result;
+  }
+  const { where, ...match } = rule.match ?? {};
   for (const key of ["repo", "status", "assignee", "project", "label"] as const) {
     if (match[key]) match[key] = match[key].trim().toLowerCase();
   }
   return canonicalJson({
-    ...match, changed: match.changed?.slice().sort(), schema: rule.schema,
-    filter: { headers: Object.fromEntries(headers), body: Object.fromEntries(body) },
-    headers: Object.fromEntries(Object.entries(rule.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])),
+    ...match, changed: match.changed && [...new Set(match.changed)].sort(), schema: rule.schema ?? {},
+    headers: conditions(rule.headers, rule.filter?.headers, true),
+    body: conditions(where, rule.filter?.body, false),
   });
 }
 
@@ -80,8 +94,8 @@ export class WorkflowSetupStore {
     return row.version;
   }
 
-  read(actor: WorkflowActor, slug: string, version: number) {
-    return this.state.raw.transaction(() => this.snapshot(actor, slug, version)).deferred();
+  read(actor: WorkflowActor, slug: string, version: number, options?: { priorTriggers: boolean }) {
+    return this.state.raw.transaction(() => this.snapshot(actor, slug, version, options?.priorTriggers)).deferred();
   }
 
   eventCandidates(selector: string, actor?: WorkflowActor) {
@@ -120,7 +134,7 @@ export class WorkflowSetupStore {
     }).immediate();
   }
 
-  private snapshot(actor: WorkflowActor, slug: string, version: number) {
+  private snapshot(actor: WorkflowActor, slug: string, version: number, includePriorTriggers = false) {
     const scope = workflowScope(actor);
     const db = this.state.raw;
     const history = db.prepare(`SELECT revision, version, at, action FROM workflow_setup_history
@@ -158,7 +172,7 @@ export class WorkflowSetupStore {
     const priorForge = prior?.binding?.kind === "forge" ? liveBinding(prior.binding, active?.event) : undefined;
     // An explicit upgrade can still copy a paused set after the new version
     // saved its required setup. Never arm historical rules on a read.
-    const previous = version > 1 ? db.prepare(`SELECT file, version FROM workflow_setup_history
+    const previous = includePriorTriggers && version > 1 ? db.prepare(`SELECT file, version FROM workflow_setup_history
       WHERE scope = ? AND slug = ? AND version < ? ORDER BY revision DESC LIMIT 1`)
       .get(scope, slug, version) as { file: string; version: number } | undefined : undefined;
     let priorTriggers: WorkflowEventRule[] | undefined;
