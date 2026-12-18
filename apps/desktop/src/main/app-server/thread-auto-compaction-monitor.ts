@@ -2,6 +2,7 @@ import { readCodexContextWindow } from "@pwragent/shared/thread-context-window";
 import {
   AUTO_COMPACTION_ALL,
   effectiveAutoCompactionRules,
+  matchAutoCompactionRule,
   resolveAutoCompactionThreshold,
   resolveIdleAutoCompactionPolicy,
   resolvePreSleepWarmWindowMs,
@@ -166,6 +167,7 @@ export class ThreadAutoCompactionMonitor {
   private rulesInitialized = false;
   private cachedSavedRules?: readonly DesktopAutoCompactionRule[];
   private cachedEffectiveRules: EffectiveAutoCompactionRule[] = [];
+  private cachedEnabledBackends = new Set<string>();
   private cachedIdleBackends = new Set<string>();
   private cachedPreSleepBackends = new Set<string>();
   private requestSequence = 0;
@@ -418,6 +420,10 @@ export class ThreadAutoCompactionMonitor {
     const key = this.key(backend, threadId);
     let entry = this.threads.get(key);
     if (!entry) {
+      // Usage reports also arrive for providers without rules. Existing entries
+      // still need events to finish tracking requests accepted before a change.
+      this.resolveRules();
+      if (!this.hasEnabledRule(backend)) return;
       entry = { backend, threadId, state: INITIAL_AUTO_COMPACTION_STATE, chain: Promise.resolve(), turnEndedSeq: 0 };
       this.threads.set(key, entry);
     }
@@ -445,6 +451,10 @@ export class ThreadAutoCompactionMonitor {
     return (this.host.now ?? Date.now)();
   }
 
+  private hasEnabledRule(backend: AppServerBackendKind): boolean {
+    return this.cachedEnabledBackends.has(AUTO_COMPACTION_ALL) || this.cachedEnabledBackends.has(backend);
+  }
+
   private mayHaveIdleCompactionRule(backend: AppServerBackendKind): boolean {
     this.resolveRules();
     return this.cachedIdleBackends.has(AUTO_COMPACTION_ALL)
@@ -461,6 +471,9 @@ export class ThreadAutoCompactionMonitor {
     this.rulesInitialized = true;
     this.cachedSavedRules = saved;
     this.cachedEffectiveRules = effectiveAutoCompactionRules(saved);
+    this.cachedEnabledBackends = new Set(
+      this.cachedEffectiveRules.filter((rule) => rule.enabled).map((rule) => rule.provider),
+    );
     this.cachedPreSleepBackends = new Set(
       this.cachedEffectiveRules
         .filter((rule) => rule.enabled && rule.preSleepMinTokens !== undefined)
@@ -563,7 +576,7 @@ export class ThreadAutoCompactionMonitor {
     if (!Number.isFinite(fill.usedTokens) || fill.usedTokens < 0) return;
     entry.lastFill = fill;
     const rules = this.resolveRules();
-    const model = fill.model ?? await this.host.resolveThreadModel(entry);
+    const model = fill.model ?? (this.hasEnabledRule(entry.backend) ? await this.host.resolveThreadModel(entry) : undefined);
     if (model) entry.lastModel = model;
     entry.threshold = resolveAutoCompactionThreshold({
       rules,
@@ -636,7 +649,20 @@ export class ThreadAutoCompactionMonitor {
       input.kind === "turn-ended" ? { ended: true, endedTurnId: input.turnId } : undefined,
     );
     await this.publishState(entry);
-    if (step.command) await this.run(entry, step.command);
+    if (!step.command) return;
+    // Support checks and status publication can outlive the rule authorizing
+    // a compact. Never cancel the continuation of an already accepted request.
+    if (step.command.kind !== "start-continuation") {
+      const current = matchAutoCompactionRule(this.resolveRules(), { backend: entry.backend, model: entry.lastModel });
+      const planned = entry.threshold?.rule;
+      if (!current?.enabled || !planned || !sameAutoCompactionRules([planned], [current])) {
+        entry.threshold = undefined;
+        entry.idlePolicy = undefined;
+        await this.apply(entry, { kind: "reset" });
+        return;
+      }
+    }
+    await this.run(entry, step.command);
   }
 
   private async run(entry: ThreadEntry, command: AutoCompactionCommand): Promise<void> {

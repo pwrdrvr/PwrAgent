@@ -307,6 +307,63 @@ describe("ThreadAutoCompactionMonitor", () => {
     monitor.dispose();
   });
 
+  it.each(["model lookup", "status publish"])("does not dispatch a removed rule after a delayed %s", async (delay) => {
+    const world = fakeRegistry({ backend: "codex", canSteer: false });
+    const gate = Promise.withResolvers<string>();
+    const started = Promise.withResolvers<void>();
+    const pause = () => {
+      started.resolve();
+      return gate.promise;
+    };
+    if (delay === "model lookup") world.registry.resolveAutoCompactionModel.mockImplementationOnce(pause);
+    else world.registry.publishLocalEvent.mockImplementationOnce(async () => { await pause(); });
+    let rules: DesktopAutoCompactionRule[] = [{ provider: "codex", model: "*", enabled: true, contextWindowTokens: 200_000 }];
+    const monitor = createRegistryAutoCompactionMonitor({
+      registry: world.registry,
+      resolveSavedRules: () => rules,
+      log: { info: vi.fn(), warn: vi.fn() },
+    });
+    monitor.start();
+    onTestFinished(() => monitor.dispose());
+    world.emit({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "thread-1",
+        tokenUsage: { last: { totalTokens: 450_000 }, modelContextWindow: 1_000_000 },
+      },
+    } as AgentEvent["notification"]);
+    await started.promise;
+    rules = [];
+    gate.resolve("gpt-6.2-sol");
+    await monitor.idle();
+    expect(world.registry.startAutoCompaction).not.toHaveBeenCalled();
+    world.fill(450_001);
+    await monitor.idle();
+    expect(world.registry.resolveAutoCompactionModel).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips model lookups and allocations on unconfigured Codex usage streams", async () => {
+    const world = fakeRegistry({ backend: "codex", canSteer: false });
+    const monitor = start(world);
+    onTestFinished(() => monitor.dispose());
+    for (const threadId of ["a", "b"]) {
+      for (let i = 0; i < 3; i += 1) {
+        world.emit({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId,
+            tokenUsage: { last: { totalTokens: 450_000 + i }, modelContextWindow: 1_000_000 },
+          },
+        } as AgentEvent["notification"]);
+        monitor.notePendingWait({ backend: "codex", threadId });
+      }
+    }
+    await monitor.idle();
+    expect(world.registry.resolveAutoCompactionModel).not.toHaveBeenCalled();
+    expect(monitor.stateFor("codex", "a")).toBeUndefined();
+    expect(world.registry.startAutoCompaction).not.toHaveBeenCalled();
+  });
+
   it("reads Codex context fill from the last request against the model window", () => {
     expect(readCodexContextFill({
       total: { totalTokens: 900_000 },
