@@ -2985,6 +2985,27 @@ describe("Claude SDK backend", () => {
       expect(f.run).not.toHaveBeenCalled();
     });
 
+    it("finds a selected session in its own folder without searching every project folder", async () => {
+      const f = await fixture();
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      const session = await f.store.read(threadId);
+      session.sdkSessionId = SDK_SESSION;
+      session.sdkSessionDir = path.join(f.root, "moved-from");
+      await f.store.save(session);
+      const read = f.backendOptions.getSessionInfo;
+      read.mockImplementation(async (_id: string, options?: { dir?: string }) =>
+        options?.dir === session.sdkSessionDir ? { sessionId: SDK_SESSION } : undefined);
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
+      // A search of every folder costs about 9 ms per thousand projects.
+      expect(read.mock.calls).toEqual([[SDK_SESSION, { dir: session.sdkSessionDir }]]);
+      // A session written elsewhere is still found by the full search.
+      read.mockReset();
+      read.mockImplementation(async (_id: string, options?: { dir?: string }) =>
+        options?.dir ? undefined : { sessionId: SDK_SESSION });
+      expect(await f.backend.isResumeSessionMissing(threadId)).toBe(false);
+      expect(read.mock.calls).toEqual([[SDK_SESSION, { dir: session.sdkSessionDir }], [SDK_SESSION]]);
+    });
+
     it.each([true, false])("recovers only the resumed session when startup rejects before init (matches: %s)", async (matches) => {
       const id = matches ? SDK_SESSION : "00000000-0000-4000-8000-000000000001";
       const failure = `Claude Code returned an error result: No conversation found with session ID: ${id}`;
