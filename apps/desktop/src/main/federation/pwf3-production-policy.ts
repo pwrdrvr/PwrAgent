@@ -41,7 +41,7 @@ const grants = {
   permissions: Permissions, viewer: string, target: string) => boolean>;
 
 export function nativeScopes(viewer: string, target: string, capabilities: readonly FederationCapability[],
-  permissions: Permissions): bigint {
+  permissions: Permissions = { remoteShells: false, filePush: false }): bigint {
   if (!viewer || !target || viewer === target) return 0n;
   return capabilityMask(viewer, target, capabilities, permissions);
 }
@@ -73,7 +73,14 @@ export function pairingAuthorities(bound: string, advertised: readonly string[])
   return [...hosts];
 }
 
-export function gatewayPin(id: string, pem: string, scopes = 19n): Pin {
+// The configured gateway pin doubles as the migration offer. Preserve its
+// existing duplex transport limits. In particular, expanding the native
+// ceiling must not grant new authority to an already configured gateway.
+const gatewayOffer = Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_TRANSCRIPT_READ
+  | Pwf3GrantScope.SCOPE_GIT_READ | Pwf3GrantScope.SCOPE_PTY_OPERATE | Pwf3GrantScope.SCOPE_TCP_FORWARD
+  | Pwf3GrantScope.SCOPE_BLOB_READ | Pwf3GrantScope.SCOPE_BLOB_WRITE;
+
+export function gatewayPin(id: string, pem: string, scopes: bigint = gatewayOffer): Pin {
   const key = createPublicKey(pem);
   if (key.asymmetricKeyType !== "ed25519") throw new Error("Expected Ed25519 gateway");
   return { id, key: key.export({ type: "spki", format: "der" }).subarray(-32), scopes: scopes & ceiling };
@@ -85,7 +92,7 @@ export function trustedPeerPin(id: string, pem: string, role: FederationPeerRole
   // A legacy trust record has no explicit native administration grant.
   const scopes = role === "full"
     ? capabilityMask(id, "", capabilities, { ...permissions, peerAdmin: undefined })
-    : capabilities.includes("thread_navigation") ? Pwf3GrantScope.SCOPE_NAV_READ : 0n;
+    : Pwf3GrantScope.SCOPE_NAV_READ;
   return { ...pin, scopes };
 }
 

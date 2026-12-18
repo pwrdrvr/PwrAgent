@@ -8,7 +8,7 @@ import { Pwf3GrantScope, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { decodeWireError } from "@pwragent/federation/pwf3/codec";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
-import { nativeScopes, ProductionPolicy, trustedPeerPin } from "../federation/pwf3-production-policy";
+import { gatewayPin, nativeScopes, ProductionPolicy, trustedPeerPin } from "../federation/pwf3-production-policy";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 
 function pair() {
@@ -95,7 +95,8 @@ it("binds migration to both identities, the authenticated session and the narrow
   const { migrationProof, verifyMigration } = await import("../federation/pwf3-migration");
   const keys = pair();
   const identity = Pwf3IdentityKeyStore.fromPem("client", keys.privateKeyPem);
-  const pin = { id: identity.id, key: identity.key, scopes: 1n };
+  const pin = gatewayPin(identity.id, keys.publicKeyPem, 1n);
+  expect(pin.scopes).toBe(1n);
   const proof = migrationProof(identity, "gateway", "live", 65n);
   const check = (value: unknown, session = "live", recipient = "gateway") =>
     verifyMigration(value, pin, keys.publicKeyPem, recipient, session);

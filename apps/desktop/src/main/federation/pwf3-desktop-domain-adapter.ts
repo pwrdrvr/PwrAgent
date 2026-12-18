@@ -1,0 +1,727 @@
+import { createHash } from "node:crypto";
+import { revision as wireRevision } from "@pwragent/federation/pwf3/cbor";
+import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
+import { projectWorkspaceGitSummary } from "@pwragent/owner-core/pwf3-domain-projections";
+import { CommandError, type CommandProgress, type CommandReceiptStore, type CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
+import type { FederationCapability, FederationLoadStatus } from "@pwragent/shared/contracts/federation";
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import type { AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import {
+  commands, queries, type CommandTag, type Dispatch, type DomainRead, type Lookup, type ResourceRef, type ThreadKey,
+} from "@pwragent/shared/contracts/pwf3-registry";
+import type { DesktopApplicationsSnapshot } from "@pwragent/shared/contracts/settings";
+import type { MessagingPlatformStatus } from "@pwragent/shared/contracts/messaging";
+import type { FactoryPeerProjectsResponse } from "@pwragent/shared/factory-projection";
+import { resolveDurableFederationCallerOrigin } from "@pwragent/shared/provider-automation-policy";
+import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
+import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { commandHandlers, DomainDispatcher, type OwnerCommands, type OwnerContext, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
+import type { FederationServices } from "./federation-services";
+import { SERVICE_LEASE_MS } from "./federation-service-socket";
+import type { FederationPtyService } from "./federation-pty-service";
+import type { RemoteProjectService } from "./remote-project-service";
+
+type QueryTag = DomainRead["tag"];
+type Method<K> = K extends `${infer D}.${infer A}` ? `${D}${Capitalize<A>}` : never;
+type Bindings<K extends string> = { [T in K]: readonly [Method<T>, FederationCapability] };
+
+// A scope covers a family of operations. Require the specific feature too,
+// including for lookups and for calls delegated through a gateway.
+const queryBindings = {
+  "directory.roots": ["directoryRoots", "remote_project_management_v1"],
+  "directory.browse": ["directoryBrowse", "remote_project_management_v1"],
+  "directory.launchpad": ["directoryLaunchpad", "launchpad_metadata"],
+  "thread.admission": ["threadAdmission", "thread_navigation"],
+  "thread.skills": ["threadSkills", "file_pull"],
+  "thread.backends": ["threadBackends", "thread_navigation"],
+  "model.recents": ["modelRecents", "thread_detail"],
+  "usage.activity": ["usageActivity", "thread_detail"],
+  "usage.pricing": ["usagePricing", "thread_detail"],
+  "usage.analysis": ["usageAnalysis", "thread_detail"],
+  "output.inspect": ["outputInspect", "thread_detail"],
+  "tools.history": ["toolsHistory", "thread_detail"],
+  "turn.active": ["turnActive", "turn_control"],
+  "rewind.preview": ["rewindPreview", "turn_control"],
+  "mcp.connections": ["mcpConnections", "thread_mcp_connections"],
+  "mcp.threadConnections": ["mcpThreadConnections", "thread_mcp_connections"],
+  "mcp.describe": ["mcpDescribe", "thread_mcp_connections"],
+  "mcp.app": ["mcpApp", "thread_mcp_connections"],
+  "mcp.servers": ["mcpServers", "thread_mcp_connections"],
+  "agent.memory": ["agentMemory", "turn_control"],
+  "files.recent": ["filesRecent", "file_pull"],
+  "files.browse": ["filesBrowse", "file_pull"],
+  "git.forge": ["gitForge", "thread_navigation"],
+  "git.preflight": ["gitPreflight", "thread_navigation"],
+  "git.heldWakes": ["gitHeldWakes", "thread_navigation"],
+  "git.drift": ["gitDrift", "thread_navigation"],
+  "git.plan": ["gitPlan", "thread_navigation"],
+  "git.pullRequests": ["gitPullRequests", "thread_navigation"],
+  "git.status": ["gitStatus", "thread_navigation"],
+  "git.workingState": ["gitWorkingState", "thread_navigation"],
+  "git.commits": ["gitCommits", "thread_navigation"],
+  "git.diff": ["gitDiff", "thread_navigation"],
+  "git.lock": ["gitLock", "thread_navigation"],
+  "pty.state": ["ptyState", "remote_pty"],
+  "pty.list": ["ptyList", "remote_pty"],
+  "pty.snapshot": ["ptySnapshot", "remote_pty"],
+  "tcp.services": ["tcpServices", "service_forward_v2"],
+  "messaging.pdf": ["messagingPdf", "messaging_route"],
+  "messaging.platforms": ["messagingPlatforms", "messaging_route"],
+  "messaging.destinations": ["messagingDestinations", "messaging_destinations"],
+  "messaging.binding": ["messagingBinding", "messaging_route"],
+  "admin.workspace": ["adminWorkspace", "peer_roles_v1"],
+  "admin.applications": ["adminApplications", "peer_roles_v1"],
+  "admin.capture": ["adminCapture", "peer_roles_v1"],
+  "admin.load": ["adminLoad", "peer_roles_v1"],
+  "admin.shutdown": ["adminShutdown", "peer_roles_v1"],
+  "admin.update": ["adminUpdate", "peer_roles_v1"],
+  "admin.hostPolicy": ["adminHostPolicy", "peer_roles_v1"],
+  "admin.peers": ["adminPeers", "peer_roles_v1"],
+  "admin.probe": ["adminProbe", "peer_roles_v1"],
+  "factory.items": ["factoryItems", "factory_federation_v2"],
+  "factory.prStates": ["factoryPrStates", "factory_federation_v2"],
+  "factory.projects": ["factoryProjects", "factory_federation_v2"],
+  "factory.policies": ["factoryPolicies", "factory_federation_v2"],
+  "todo.review": ["todoReview", "thread_todos"],
+  "todo.environment": ["todoEnvironment", "thread_todos"],
+  "todo.autoFix": ["todoAutoFix", "thread_todos"],
+  "operator.requests": ["operatorRequests", "operator_requests"],
+  "notifications.snapshot": ["notificationsSnapshot", "agent_notifications"],
+  "research.snapshot": ["researchSnapshot", "thread_research"],
+  "research.changes": ["researchChanges", "thread_research"],
+  "research.events": ["researchEvents", "thread_research"],
+  "research.search": ["researchSearch", "thread_research"],
+  "research.readItem": ["researchReadItem", "thread_research"],
+  "research.harnessStatus": ["researchHarnessStatus", "thread_research"],
+  "research.harnessCheck": ["researchHarnessCheck", "thread_research"],
+  "research.listMathosSwarms": ["researchListMathosSwarms", "thread_research"],
+  "checkout.discovery": ["checkoutDiscovery", "factory_federation_v2"],
+  "checkout.status": ["checkoutStatus", "factory_federation_v2"],
+} as const satisfies Bindings<QueryTag>;
+
+const commandBindings = {
+  "directory.register": ["directoryRegister", "remote_project_management_v1"],
+  "directory.remove": ["directoryRemove", "remote_project_management_v1"],
+  "directory.archive": ["directoryArchive", "remote_project_management_v1"],
+  "directory.seen": ["directorySeen", "remote_project_management_v1"],
+  "attention.release": ["attentionRelease", "thread_navigation"],
+  "thread.create": ["threadCreate", "turn_control"],
+  "thread.fork": ["threadFork", "turn_control"],
+  "thread.archive": ["threadArchive", "thread_navigation"],
+  "thread.restore": ["threadRestore", "thread_navigation"],
+  "thread.undoArchive": ["threadUndoArchive", "thread_navigation"],
+  "thread.rename": ["threadRename", "thread_navigation"],
+  "thread.seen": ["threadSeen", "thread_navigation"],
+  "thread.reaction": ["threadReaction", "thread_navigation"],
+  "thread.lock": ["threadLock", "thread_navigation"],
+  "thread.hibernate": ["threadHibernate", "thread_navigation"],
+  "thread.pin": ["threadPin", "thread_navigation"],
+  "thread.settle": ["threadSettle", "thread_settle_snooze"],
+  "directory.settle": ["directorySettle", "thread_settle_snooze"],
+  "thread.snooze": ["threadSnooze", "thread_settle_snooze"],
+  "thread.undoPlacement": ["threadUndoPlacement", "thread_navigation"],
+  "thread.reorderPins": ["threadReorderPins", "thread_navigation"],
+  "directory.pin": ["directoryPin", "remote_project_management_v1"],
+  "directory.reorderPins": ["directoryReorderPins", "remote_project_management_v1"],
+  "thread.mount": ["threadMount", "thread_grouping"],
+  "thread.parent": ["threadParent", "thread_parent_mutation_v1"],
+  "thread.order": ["threadOrder", "thread_grouping"],
+  "thread.collapse": ["threadCollapse", "thread_grouping"],
+  "turn.start": ["turnStart", "turn_control"],
+  "turn.steer": ["turnSteer", "turn_control"],
+  "turn.queue": ["turnQueue", "turn_control"],
+  "turn.restart": ["turnRestart", "turn_control"],
+  "queue.edit": ["queueEdit", "turn_control"],
+  "queue.cancel": ["queueCancel", "turn_control"],
+  "queue.release": ["queueRelease", "turn_control"],
+  "queue.reorder": ["queueReorder", "turn_queue_reorder"],
+  "queue.pause": ["queuePause", "turn_queue_pause"],
+  "turn.recover": ["turnRecover", "turn_control"],
+  "review.start": ["reviewStart", "turn_control"],
+  "review.pr": ["reviewPr", "turn_control"],
+  "review.extended": ["reviewExtended", "turn_control"],
+  "review.messaging": ["reviewMessaging", "messaging_route"],
+  "turn.control": ["turnControl", "turn_control"],
+  "turn.interrupt": ["turnInterrupt", "turn_control"],
+  "agent.stop": ["agentStop", "turn_control"],
+  "agent.dismissFailed": ["agentDismissFailed", "sub_agent_failure_dismissal"],
+  "thread.compact": ["threadCompact", "turn_control"],
+  "thread.rewind": ["threadRewind", "turn_control"],
+  "thread.undoRewind": ["threadUndoRewind", "turn_control"],
+  "schedule.upsert": ["scheduleUpsert", "scheduled_actions"],
+  "schedule.cancel": ["scheduleCancel", "scheduled_actions"],
+  "schedule.run": ["scheduleRun", "scheduled_actions"],
+  "mcp.configure": ["mcpConfigure", "thread_mcp_connections"],
+  "execution.set": ["executionSet", "turn_control"],
+  "execution.queue": ["executionQueue", "turn_control"],
+  "execution.cancel": ["executionCancel", "turn_control"],
+  "runtime.option": ["runtimeOption", "turn_control"],
+  "thread.agent": ["threadAgent", "turn_control"],
+  "agent.writeMemory": ["agentWriteMemory", "turn_control"],
+  "thread.tokenMiser": ["threadTokenMiser", "turn_control"],
+  "thread.jobMonitor": ["threadJobMonitor", "thread_job_monitor_control"],
+  "thread.model": ["threadModel", "turn_control"],
+  "model.record": ["modelRecord", "thread_detail"],
+  "mcp.call": ["mcpCall", "thread_mcp_connections"],
+  "approval.decide": ["approvalDecide", "pending_request_control"],
+  "approval.guardian": ["approvalGuardian", "pending_request_control"],
+  "environment.continue": ["environmentContinue", "environment_actions"],
+  "environment.acknowledge": ["environmentAcknowledge", "environment_actions"],
+  "environment.run": ["environmentRun", "environment_actions"],
+  "environment.stop": ["environmentStop", "environment_actions"],
+  "environment.set": ["environmentSet", "environment_actions"],
+  "launchpad.ensure": ["launchpadEnsure", "launchpad_metadata"],
+  "directory.attach": ["directoryAttach", "remote_project_management_v1"],
+  "directory.detach": ["directoryDetach", "remote_project_management_v1"],
+  "launchpad.materialize": ["launchpadMaterialize", "launchpad_metadata"],
+  "launchpad.manage": ["launchpadManage", "launchpad_metadata"],
+  "files.record": ["filesRecord", "file_pull"],
+  "git.clone": ["gitClone", "remote_project_management_v1"],
+  "git.cancelClone": ["gitCancelClone", "remote_project_management_v1"],
+  "git.detach": ["gitDetach", "thread_git_actions_v1"],
+  "git.autoDispatch": ["gitAutoDispatch", "thread_git_actions_v1"],
+  "git.cancelDispatch": ["gitCancelDispatch", "thread_git_actions_v1"],
+  "git.dispatch": ["gitDispatch", "thread_git_actions_v1"],
+  "git.watch": ["gitWatch", "thread_pr_watch_control_v1"],
+  "git.automation": ["gitAutomation", "project_forge_automation"],
+  "git.resolveWake": ["gitResolveWake", "thread_git_actions_v1"],
+  "git.squashMerge": ["gitSquashMerge", "thread_pull_request_merge_v1"],
+  "git.expectedBranch": ["gitExpectedBranch", "thread_git_actions_v1"],
+  "git.retainDrift": ["gitRetainDrift", "thread_git_actions_v1"],
+  "git.switch": ["gitSwitch", "thread_git_actions_v1"],
+  "git.draft": ["gitDraft", "thread_git_actions_v1"],
+  "git.commitPush": ["gitCommitPush", "thread_git_actions_v1"],
+  "git.handoff": ["gitHandoff", "thread_git_actions_v1"],
+  "git.newWorktree": ["gitNewWorktree", "thread_git_actions_v1"],
+  "git.recreate": ["gitRecreate", "thread_git_actions_v1"],
+  "git.moveMain": ["gitMoveMain", "thread_git_actions_v1"],
+  "git.remove": ["gitRemove", "thread_git_actions_v1"],
+  "pty.open": ["ptyOpen", "remote_pty"],
+  "pty.resize": ["ptyResize", "remote_pty"],
+  "pty.detach": ["ptyDetach", "remote_pty"],
+  "pty.reattach": ["ptyReattach", "remote_pty"],
+  "pty.close": ["ptyClose", "remote_pty"],
+  "tcp.lease": ["tcpLease", "service_forward_v2"],
+  "tcp.renew": ["tcpRenew", "service_forward_v2"],
+  "tcp.release": ["tcpRelease", "service_forward_v2"],
+  "tcp.open": ["tcpOpen", "service_forward_v2"],
+  "tcp.close": ["tcpClose", "service_forward_v2"],
+  "tcp.remove": ["tcpRemove", "service_forward_v2"],
+  "dependency.write": ["dependencyWrite", "thread_dependencies_v1"],
+  "todo.write": ["todoWrite", "thread_todos"],
+  "todo.review": ["todoReview", "thread_todos"],
+  "todo.resolve": ["todoResolve", "thread_todos"],
+  "todo.batch": ["todoBatch", "thread_todos"],
+  "todo.check": ["todoCheck", "thread_todos"],
+  "todo.project": ["todoProject", "thread_todos"],
+  "todo.access": ["todoAccess", "thread_todos"],
+  "todo.action": ["todoAction", "thread_todos"],
+  "todo.plan": ["todoPlan", "thread_todos"],
+  "todo.disarm": ["todoDisarm", "thread_todos"],
+  "todo.deploy": ["todoDeploy", "thread_todos"],
+  "todo.ack": ["todoAck", "thread_todos"],
+  "operator.reply": ["operatorReply", "operator_requests"],
+  "notifications.seen": ["notificationsSeen", "agent_notifications"],
+  "notifications.dismiss": ["notificationsDismiss", "agent_notifications"],
+  "notifications.manage": ["notificationsManage", "agent_notifications"],
+  "handoff.prepare": ["handoffPrepare", "thread_handoff"],
+  "handoff.send": ["handoffSend", "thread_handoff"],
+  "handoff.import": ["handoffImport", "thread_handoff"],
+  "messaging.deliver": ["messagingDeliver", "messaging_route"],
+  "messaging.upload": ["messagingUpload", "messaging_files"],
+  "factory.step": ["factoryStep", "factory_federation_v2"],
+  "factory.pr": ["factoryPr", "factory_federation_v2"],
+  "factory.continuation": ["factoryContinuation", "factory_federation_v2"],
+  "factory.autopilot": ["factoryAutopilot", "factory_federation_v2"],
+  "factory.refinery": ["factoryRefinery", "factory_federation_v2"],
+  "research.work": ["researchWork", "thread_research"],
+  "research.prepare": ["researchPrepare", "thread_research"],
+  "research.withdraw": ["researchWithdraw", "thread_research"],
+  "research.update": ["researchUpdate", "thread_research"],
+  "research.harnessStart": ["researchHarnessStart", "thread_research"],
+  "research.harnessReconcile": ["researchHarnessReconcile", "thread_research"],
+  "checkout.request": ["checkoutRequest", "factory_federation_v2"],
+  "checkout.extend": ["checkoutExtend", "factory_federation_v2"],
+  "checkout.release": ["checkoutRelease", "factory_federation_v2"],
+  "checkout.cancel": ["checkoutCancel", "factory_federation_v2"],
+  "checkout.delegate": ["checkoutDelegate", "factory_federation_v2"],
+  "admin.reloadMcp": ["adminReloadMcp", "peer_roles_v1"],
+  "admin.launch": ["adminLaunch", "peer_roles_v1"],
+  "admin.trust": ["adminTrust", "peer_roles_v1"],
+  "admin.icon": ["adminIcon", "peer_roles_v1"],
+  "admin.name": ["adminName", "peer_roles_v1"],
+  "admin.intake": ["adminIntake", "peer_roles_v1"],
+  "admin.peerPolicy": ["adminPeerPolicy", "peer_roles_v1"],
+  "admin.membership": ["adminMembership", "peer_roles_v1"],
+  "outpost.modelSync": ["outpostModelSync", "outpost_model_sync_v1"],
+  "outpost.update": ["outpostUpdate", "outpost_self_update_v1"],
+  "outpost.shutdown": ["outpostShutdown", "outpost_host_policy_v1"],
+} as const satisfies Bindings<CommandTag>;
+
+type Registry = Pick<DesktopBackendRegistry,
+  "getActiveTurnForThread" | "isThreadLocked" | "listBackends" | "listThreadMcpServers" | "describeThreadMcpConnections"
+  | "setThreadMcpConnections" | "setThreadLock" | "renameThread" | "startThread" | "forkThread"
+  | "setThreadJobMonitorCreation" | "setThreadTokenMiser" | "setThreadModelSettings" | "interruptTurn"
+  | "runCodexEnvironmentAction" | "setCodexThreadEnvironment"
+  | "submitTurn" | "submitTurnIfIdle" | "steerTurn">;
+
+type Request = DomainRead | Dispatch | Lookup;
+type Policy = {
+  capabilities(viewer: string): readonly FederationCapability[];
+  // Check the complete target (including nested targets and any revisions)
+  // on the owner. Receipt lookups have no typedInput.
+  authorize(context: OwnerContext, request: Request): boolean;
+};
+
+export type DesktopDomainOptions = Policy & {
+  owner: string;
+  // Supply SqliteCommandReceiptStore from the profile's storage adapter.
+  store: CommandReceiptStore;
+  registry?: Registry;
+  navigation?: {
+    markLocalThreadSeen: typeof import("../app-server/mark-local-thread-seen").markLocalThreadSeen;
+    setLocalDirectoryPin: typeof import("../app-server/local-directory-pins").setLocalDirectoryPin;
+    setLocalThreadSnooze: typeof import("../app-server/thread-snooze-service").setLocalThreadSnooze;
+    setLocalThreadSettled: typeof import("../app-server/thread-settle-service").setLocalThreadSettled;
+  };
+  admin?: {
+    readApplications(): Promise<DesktopApplicationsSnapshot>;
+    getLoadStatus(): Promise<FederationLoadStatus>;
+  };
+  recents?: Pick<typeof import("../storage/desktop-recents-service"), "listModelSettingsRecents" | "recordModelSettingsRecent">;
+  messagingPlatforms?: () => Promise<MessagingPlatformStatus[]>;
+  factoryProjects?: (viewer: string) => Promise<FactoryPeerProjectsResponse>;
+  // An immutable, viewer-filtered navigation observation and its owner cursor.
+  inventory?(viewer: string, signal: AbortSignal): Promise<{
+    index: NavigationQueryIndex;
+    snapshot: { epoch: bigint; seq: bigint };
+  }>;
+  projects?: Pick<RemoteProjectService, "handle">;
+  tcp?: {
+    services: Pick<FederationServices, "list" | "lease" | "release" | "renew" | "remove">;
+    threads(viewer: string): Iterable<ThreadKey>;
+  };
+  pty?: {
+    service: Pick<FederationPtyService, "resize" | "close">;
+    owns(viewer: string, session: string, lease: string, stream?: number): boolean;
+  };
+  // Resolve only owner-verified, caller/target-bound references. An absent
+  // resolver disables submissions with resources, never strips them.
+  input?(context: OwnerContext, thread: ThreadKey, text: string, refs: ResourceRef[]): Promise<AppServerTurnInputItem[]>;
+  // Optional native platform operations. Each consumes the exact registered
+  // selector or target and typed input, never an embedded method envelope.
+  reads?: Partial<OwnerQueries>;
+  writes?: Partial<OwnerCommands>;
+};
+
+function deny(code: E = E.ERR_SCOPE_DENIED): never {
+  throw new CommandError(code);
+}
+
+function local({ threadId, backend }: ThreadKey) {
+  if (!isAppServerBackendKind(backend)) deny(E.ERR_PROFILE_UNSUPPORTED);
+  return { threadId, backend };
+}
+
+function revision(value: unknown) {
+  return createHash("sha256").update(JSON.stringify(value)).digest().subarray(0, 16);
+}
+
+function page<T>(items: T[], { cursor, limit = 200 }: { cursor?: Uint8Array; limit?: number }) {
+  const start = cursor?.length === 20 ? Buffer.from(cursor).readUInt32BE() : 0;
+  if (cursor && (!start || start >= items.length || !revision(items).equals(cursor.subarray(4)))) deny(E.ERR_CURSOR_EXPIRED);
+  const end = start + limit;
+  if (end >= items.length) return { items: items.slice(start) };
+  const nextCursor = Buffer.concat([Buffer.alloc(4), revision(items)]);
+  nextCursor.writeUInt32BE(end);
+  return { items: items.slice(start, end), nextCursor };
+}
+
+const completed = { state: "completed", outcome: "completed" } as const;
+const failed = { state: "completed", outcome: "failed" } as const;
+
+function registryReads(registry: Registry): Partial<OwnerQueries> {
+  return {
+    async threadBackends(selector) {
+      const { backends } = await registry.listBackends();
+      return page(backends.map(({ kind, label }) => ({ id: kind, name: label })), selector);
+    },
+    async threadAdmission(thread) {
+      const target = local(thread);
+      const status = await registry.isThreadLocked(target) ? "locked"
+        : registry.getActiveTurnForThread(target) ? "busy" : "idle";
+      return { id: thread.threadId, status, revision: revision([thread.backend, thread.threadId, status]) };
+    },
+    async turnActive(thread) {
+      const active = registry.getActiveTurnForThread(local(thread));
+      return active ? { turnId: active.turnId } : {};
+    },
+    async mcpThreadConnections(selector) {
+      const { connections } = await registry.describeThreadMcpConnections(local(selector.thread));
+      return page(connections.map(({ connectionId, state, configured }) => ({
+        id: connectionId, status: state, revision: revision([connectionId, state, configured]),
+      })), selector);
+    },
+    async mcpDescribe(selector) {
+      const { connections } = await registry.describeThreadMcpConnections(local(selector.thread));
+      return page(connections.map(({ connectionId, displayName }) => ({ id: connectionId, name: displayName })), selector);
+    },
+    async mcpServers(selector) {
+      const { servers } = await registry.listThreadMcpServers(local(selector.thread));
+      return page(servers.map(({ name }) => ({ id: name, name })), selector);
+    },
+  };
+}
+
+function registryWrites(registry: Registry, options: DesktopDomainOptions): Partial<OwnerCommands> {
+  async function input(context: OwnerContext, target: ThreadKey, message: { input: string; resources?: ResourceRef[] }) {
+    if (!message.resources?.length) return [{ type: "text" as const, text: message.input }];
+    if (!options.input) deny(E.ERR_PROFILE_UNSUPPORTED);
+    return options.input(context, target, message.input, message.resources);
+  }
+  return {
+    async threadCreate(_, { backend, projectKey, title, model }) {
+      if (!isAppServerBackendKind(backend)) return failed;
+      const created = await registry.startThread({ backend, directoryKey: projectKey, model, rejectExecutionModePromotion: true });
+      const result = { backend: created.backend, threadId: created.threadId };
+      if (title !== undefined) await registry.renameThread({ ...result, name: title });
+      return { ...completed, result };
+    },
+    async threadFork(thread, { turnId, title }) {
+      const fork = await registry.forkThread({
+        backend: local(thread).backend, sourceThreadId: thread.threadId, lastTurnId: turnId,
+      });
+      const result = { backend: fork.backend, threadId: fork.threadId };
+      if (title !== undefined) await registry.renameThread({ ...result, name: title });
+      return { ...completed, result };
+    },
+    async threadRename(thread, { title }) {
+      await registry.renameThread({ ...local(thread), name: title });
+      return completed;
+    },
+    async threadLock(thread, { enabled }, context) {
+      await registry.setThreadLock({ ...local(thread), locked: enabled }, {
+        source: "peer", sourceInstanceId: context.authenticatedOrigin,
+      });
+      return completed;
+    },
+    async threadTokenMiser(thread, { enabled }) {
+      await registry.setThreadTokenMiser({ ...local(thread), enabled });
+      return completed;
+    },
+    async threadJobMonitor(thread, { enabled }) {
+      await registry.setThreadJobMonitorCreation({ ...local(thread), enabled });
+      return completed;
+    },
+    async threadModel(thread, model) {
+      if (model.backend !== thread.backend) return failed;
+      await registry.setThreadModelSettings({ ...local(thread), model: model.model, reasoningEffort: model.effort });
+      return completed;
+    },
+    async mcpConfigure(thread, { connections }) {
+      await registry.setThreadMcpConnections({ ...local(thread), connectionIds: connections });
+      return completed;
+    },
+    async environmentRun(thread, { actionId }) {
+      await registry.runCodexEnvironmentAction({ ...local(thread), actionId });
+      return completed;
+    },
+    async environmentSet(thread, { environmentId }) {
+      await registry.setCodexThreadEnvironment({ ...local(thread), environmentId });
+      return completed;
+    },
+    async turnInterrupt(thread, { expectedTurnId }) {
+      const target = local(thread);
+      if (registry.getActiveTurnForThread(target)?.turnId !== expectedTurnId) return failed;
+      await registry.interruptTurn({ ...target, turnId: expectedTurnId });
+      return completed;
+    },
+    async turnStart(thread, message, context, work) {
+      const target = local(thread);
+      const items = await input(context, target, message);
+      const result = message.queuePolicy === "reject"
+        ? await registry.submitTurnIfIdle({ ...target, input: items, origin: "manual" })
+        : await registry.submitTurn({ ...target, input: items, origin: "manual", queueEntryId: work.workId }, "federation");
+      if (result.status === "busy") return failed;
+      return result.status === "queued" ? { state: "accepted" }
+        : { state: "dispatched", result: { turnId: result.turnId } };
+    },
+    async turnQueue(thread, message, context, work) {
+      const target = local(thread);
+      const result = await registry.submitTurn({
+        ...target, input: await input(context, target, message), origin: "manual", queueEntryId: work.workId,
+      }, "federation");
+      return { state: result.status === "queued" ? "accepted" : "dispatched", result: { queueEntryId: result.entry.id } };
+    },
+    async turnSteer(thread, message, context, work) {
+      const target = local(thread);
+      const result = await registry.steerTurn({
+        ...target, input: await input(context, target, message), expectedTurnId: message.expectedTurnId, requestId: work.workId,
+      }, undefined, "federation");
+      return { state: "dispatched", result: { turnId: result.turnId } };
+    },
+  };
+}
+
+function bindGit(options: DesktopDomainOptions, reads: Partial<OwnerQueries>) {
+  type Context = Parameters<OwnerQueries["gitStatus"]>[1];
+  async function observe(context: Context) {
+    const observation = await options.inventory!(context.authenticatedOrigin, context.signal);
+    context.signal.throwIfAborted();
+    return observation;
+  }
+  function summary(directory: NavigationQueryIndex["directories"][number]) {
+    if (!directory.path || directory.localAvailability === "unconfigured") deny();
+    const git = directory.gitStatus ?? {};
+    return projectWorkspaceGitSummary(git, {
+      dirId: directory.key, path: directory.path, gitFlags: 0,
+      gitRev: wireRevision(Buffer.from(JSON.stringify(git))).subarray(0, 16),
+    });
+  }
+  async function lookup(thread: ThreadKey, context: Context) {
+    const { index } = await observe(context);
+    const row = index.threads.find(item => !item.federation && item.source === thread.backend && item.id === thread.threadId);
+    if (!row) deny();
+    return { index, row };
+  }
+  reads.gitStatus = async ({ dirId }, context) => {
+    const { index, snapshot } = await observe(context);
+    const directory = index.directories.find(item => item.key === dirId);
+    if (!directory) deny();
+    return { typedState: summary(directory), snapshot };
+  };
+  reads.gitWorkingState = async (selector, context) => {
+    const { row, index } = await lookup(selector.thread, context);
+    const directories = new Map(index.directories.map(item => [item.path, item]));
+    return page(row.linkedDirectories.map(link => summary(directories.get(link.path) ?? deny())), selector);
+  };
+  reads.gitPullRequests = async (selector, context) => {
+    const { row } = await lookup(selector.thread, context);
+    return page((row.prs ?? []).map(({ org, repo, number, title }) => ({ org, repo, number, title: title ?? "" })), selector);
+  };
+}
+
+function bindProjects(projects: NonNullable<DesktopDomainOptions["projects"]>, reads: Partial<OwnerQueries>,
+  writes: Partial<OwnerCommands>) {
+  reads.directoryRoots = async (selector, context) => {
+    const result = await projects.handle(context.authenticatedOrigin, "listRoots", { action: "listRoots" });
+    if (result.action !== "listRoots") deny(E.ERR_INTERNAL);
+    return page(result.roots.map(root => ({ id: root, name: root })), selector);
+  };
+  // A cancellation names the original native request, not the internal
+  // work UUID. Keep project and delegated namespaces isolated on the owner.
+  const cloneId = (context: OwnerContext, project: string, id: string) =>
+    createHash("sha256").update(JSON.stringify([context.callerNamespace, project, id])).digest("hex");
+  writes.gitClone = async ({ projectKey }, { repository, branch }, context) => {
+    if (!("requestId" in context) || typeof context.requestId !== "string") return failed;
+    const result = await projects.handle(context.authenticatedOrigin, "clone", {
+      action: "clone", root: projectKey, url: repository, branch, requestId: cloneId(context, projectKey, context.requestId),
+    });
+    return result.action === "clone" ? completed : failed;
+  };
+  writes.gitCancelClone = async ({ projectKey }, { requestId }, context) => {
+    const result = await projects.handle(context.authenticatedOrigin, "cancelClone", {
+      action: "cancelClone", requestId: cloneId(context, projectKey, requestId),
+    });
+    return result.action === "cancelClone" && result.requested ? completed : failed;
+  };
+}
+
+function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<OwnerQueries>, writes: Partial<OwnerCommands>) {
+  const { services } = tcp;
+  const leases = new Map<string, { viewer: string; serviceId: string; port: number; expiresAtMs: bigint }>();
+  async function* visible(viewer: string, signal?: AbortSignal) {
+    for (const key of tcp.threads(viewer)) {
+      signal?.throwIfAborted();
+      const thread = local(key);
+      for (const service of await services.list(thread)) yield { thread, service };
+    }
+  }
+  function owns(viewer: string, serviceId: string, input: Parameters<OwnerCommands["tcpRenew"]>[1]) {
+    const lease = leases.get(input.lease);
+    return lease && lease.viewer === viewer && serviceId === input.serviceId && serviceId === lease.serviceId
+      && lease.port === input.port && input.expiresAtMs === lease.expiresAtMs && lease.expiresAtMs > BigInt(Date.now());
+  }
+  reads.tcpServices = async (selector, context) => {
+    const items = [];
+    for await (const { service: { serviceId, name, port } } of visible(context.authenticatedOrigin, context.signal)) {
+      items.push({ serviceId, name, port });
+    }
+    return page(items, selector);
+  };
+  writes.tcpLease = async ({ serviceId }, { port, requestedExpiry }, { authenticatedOrigin: viewer }) => {
+    for await (const { service, thread } of visible(viewer)) {
+      if (service.serviceId !== serviceId || service.port !== port) continue;
+      const now = BigInt(Date.now());
+      for (const [id, lease] of leases) if (lease.expiresAtMs <= now) leases.delete(id);
+      if (requestedExpiry <= now) return failed;
+      const { leaseId } = await services.lease(viewer, thread, serviceId);
+      const expiresAtMs = now + BigInt(SERVICE_LEASE_MS);
+      leases.set(leaseId, { viewer, serviceId, port, expiresAtMs });
+      return { ...completed, result: { serviceId, lease: leaseId, port, expiresAtMs } };
+    }
+    return failed;
+  };
+  writes.tcpRenew = async ({ serviceId }, input, { authenticatedOrigin: viewer }) => {
+    if (!owns(viewer, serviceId, input)) return failed;
+    services.renew(viewer, input.lease);
+    const expiresAtMs = BigInt(Date.now() + SERVICE_LEASE_MS);
+    leases.set(input.lease, { viewer, serviceId, port: input.port, expiresAtMs });
+    return { ...completed, result: { ...input, expiresAtMs } };
+  };
+  writes.tcpRelease = async ({ serviceId }, input, { authenticatedOrigin: viewer }) => {
+    if (!owns(viewer, serviceId, input)) return failed;
+    services.release(viewer, input.lease);
+    leases.delete(input.lease);
+    return completed;
+  };
+}
+
+function bindPty(pty: NonNullable<DesktopDomainOptions["pty"]>, writes: Partial<OwnerCommands>) {
+  writes.ptyResize = async ({ sessionId }, { lease, streamId, columns, rows }, { authenticatedOrigin: viewer }) => {
+    if (!pty.owns(viewer, sessionId, lease, streamId)) return failed;
+    pty.service.resize(viewer, { sessionId, cols: columns, rows });
+    return completed;
+  };
+  writes.ptyClose = async ({ sessionId }, { lease }, { authenticatedOrigin: viewer }) => {
+    if (!pty.owns(viewer, sessionId, lease)) return failed;
+    pty.service.close(viewer, { sessionId });
+    return completed;
+  };
+}
+
+function check(options: DesktopDomainOptions, context: OwnerContext, request: Request) {
+  const viewer = context.authenticatedOrigin;
+  const read = "selector" in request;
+  const target = read ? request.selector : request.target;
+  const mask = read ? queries[request.tag].mask : commands[request.tag].mask;
+  const capability = read ? queryBindings[request.tag][1] : commandBindings[request.tag][1];
+  if (!viewer || viewer === options.owner || (mask & ~context.grants)
+    || ("owner" in target && target.owner !== options.owner)
+    || !options.capabilities(viewer).includes(capability) || !options.authorize(context, request)) deny();
+}
+
+function unsupported(): never {
+  return deny(E.ERR_PROFILE_UNSUPPORTED);
+}
+
+function bindNavigation(nav: NonNullable<DesktopDomainOptions["navigation"]>, writes: Partial<OwnerCommands>) {
+  writes.threadSeen = async (thread, { seq }) => {
+    if (seq > BigInt(Number.MAX_SAFE_INTEGER)) return failed;
+    await nav.markLocalThreadSeen({ ...local(thread), seenUpdatedAt: Number(seq) });
+    return completed;
+  };
+  writes.directoryPin = async ({ dirId }, { enabled }) => {
+    await nav.setLocalDirectoryPin({ directoryKey: dirId, pinned: enabled });
+    return completed;
+  };
+  writes.threadSnooze = async (thread, { until }) => {
+    if (until > BigInt(Number.MAX_SAFE_INTEGER)) return failed;
+    const result = await nav.setLocalThreadSnooze({ ...local(thread), snoozedUntil: until ? Number(until) : null });
+    return result.refusal ? failed : completed;
+  };
+  writes.threadSettle = async (thread, { enabled }) => {
+    const result = await nav.setLocalThreadSettled({ ...local(thread), settled: enabled });
+    return result.refusal ? failed : completed;
+  };
+}
+
+export function createDesktopDomainAdapter(options: DesktopDomainOptions): DomainDispatcher {
+  const reads: Partial<OwnerQueries> = options.registry ? registryReads(options.registry) : {};
+  const writes: Partial<OwnerCommands> = options.registry ? registryWrites(options.registry, options) : {};
+  const { admin, recents } = options;
+  if (admin) {
+    reads.adminApplications = async selector => {
+      const { terminals, editors } = await admin.readApplications();
+      return page([...editors, ...terminals].map(({ id, name }) => ({ id, name })), selector);
+    };
+    reads.adminLoad = async () => {
+      const { cpuCount, loadAvg1 } = await admin.getLoadStatus();
+      if (!cpuCount) unsupported();
+      return { capacity: cpuCount, busy: Math.min(cpuCount, Math.max(0, Math.round(loadAvg1))) };
+    };
+  }
+  if (recents) {
+    reads.modelRecents = async selector => page(recents.listModelSettingsRecents("composer").flatMap(
+      ({ backend, model, reasoningEffort }) => model ? [{ backend, model, ...(reasoningEffort && { effort: reasoningEffort }) }] : [],
+    ), selector);
+    writes.modelRecord = async (_, { backend, model, effort }) => {
+      if (!isAppServerBackendKind(backend)) return failed;
+      recents.recordModelSettingsRecent("composer", { backend, model, reasoningEffort: effort });
+      return completed;
+    };
+  }
+  if (options.navigation) bindNavigation(options.navigation, writes);
+  if (options.messagingPlatforms) {
+    const platforms = options.messagingPlatforms;
+    reads.messagingPlatforms = async selector => page((await platforms()).map(({ platform, health, changedAt }) => ({
+      id: platform, status: health, revision: revision([platform, health, changedAt]),
+    })), selector);
+  }
+  if (options.factoryProjects) {
+    const projects = options.factoryProjects;
+    reads.factoryProjects = async (selector, context) => {
+      const result = await projects(context.authenticatedOrigin);
+      if (result.truncated) deny(E.ERR_ITEM_TOO_LARGE);
+      return page(result.projects.map(({ ownerProjectKey, label }) => ({ id: ownerProjectKey, name: label })), selector);
+    };
+  }
+  if (options.inventory) bindGit(options, reads);
+  if (options.projects) bindProjects(options.projects, reads, writes);
+  if (options.tcp) bindTcp(options.tcp, reads, writes);
+  if (options.pty) bindPty(options.pty, writes);
+  Object.assign(reads, options.reads);
+  Object.assign(writes, options.writes);
+  const handlers = Object.fromEntries(Object.values(queryBindings).map(([method]) =>
+    [method, reads[method] ?? unsupported])) as OwnerQueries;
+
+  const actions = Object.fromEntries(Object.values(commandBindings).map(([method]) =>
+    [method, writes[method] ?? unsupported])) as OwnerCommands;
+
+  class DesktopDispatcher extends DomainDispatcher {
+    override async read(request: DomainRead, context: OwnerContext, signal: AbortSignal) {
+      signal.throwIfAborted();
+      check(options, context, request);
+      const result = await super.read(request, context, signal);
+      signal.throwIfAborted();
+      check(options, context, request);
+      return result;
+    }
+
+    override async dispatch(request: Dispatch, context: OwnerContext) {
+      check(options, context, request);
+      if (!writes[commandBindings[request.tag][0]]) unsupported();
+      if (request.tag === "turn.steer" && request.typedInput.fallback !== "none" && !options.writes?.turnSteer) unsupported();
+      if ((request.tag === "turn.start" || request.tag === "turn.queue" || request.tag === "turn.steer")
+        && request.typedInput.resources?.length && !options.input && !options.writes?.[commandBindings[request.tag][0]]) unsupported();
+      if (request.tag === "turn.start" || request.tag === "turn.queue" || request.tag === "turn.steer") {
+        const { backend } = local(request.target);
+        assertDesktopProviderAutomationAllowed({
+          provider: backend, callerOrigin: resolveDurableFederationCallerOrigin({ callerScope: context.callerNamespace }),
+        });
+      }
+      // Admission is asynchronous. Revalidate the stored copy immediately
+      // before execution, including all target-specific revision checks.
+      return this.receipts.dispatch(context, request, (work, command) => {
+        try {
+          check(options, context, command);
+        } catch {
+          return Promise.resolve(failed);
+        }
+        // Only widen at the correlated table lookup, as in DomainDispatcher.
+        const handle = commandHandlers[command.tag] as (services: OwnerCommands, input: Dispatch,
+          caller: OwnerContext, work: CommandWork) => Promise<CommandProgress>;
+        const caller = { ...context, requestId: command.requestId };
+        return handle(actions, command, caller, work);
+      });
+    }
+
+    override receipt(request: Lookup, context: OwnerContext) {
+      check(options, context, request);
+      return super.receipt(request, context);
+    }
+  }
+
+  return new DesktopDispatcher(options.owner, options.store, handlers, actions);
+}

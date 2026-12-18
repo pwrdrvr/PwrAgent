@@ -6,7 +6,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
 import { Pwf3CoreFeature, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { bindApplication } from "../federation/pwf3-application";
-import { createDesktopResourceAdapter, desktopTransfers } from "../federation/pwf3-desktop-resource-adapter";
+import { createDesktopResourceAdapter, desktopThreadFileInput, desktopTransfers } from "../federation/pwf3-desktop-resource-adapter";
 import { ProductionPolicy } from "../federation/pwf3-production-policy";
 
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest();
@@ -81,10 +81,17 @@ async function topology(hops: number, scopes = 768n, version = 2, resume = true)
 }
 
 it.each([1, 2])("uses the thread inbox with file push disabled and reads raw bytes over %i hop(s)", async hops => {
-  const { owner, resources } = await topology(hops);
+  const { owner, resources, links } = await topology(hops);
   const client = desktopTransfers(resources, "owner");
   const ref = await client.threadFile(target.thread, "../test.bin", data);
   expect(ref.purpose).toBe("threadFile");
+  const claim = desktopThreadFileInput(owner.app.resources, () => links.at(-1)!.server);
+  const viewer = { authenticatedOrigin: "viewer" };
+  await expect(claim(viewer, { ...target.thread, threadId: "other" }, "Review", [ref])).rejects.toThrow();
+  await expect(claim({ authenticatedOrigin: "other" }, target.thread, "Review", [ref])).rejects.toThrow();
+  const [input] = await claim(viewer, target.thread, "Review", [ref]);
+  expect(input.text).toContain(hash(data).toString("hex"));
+  await expect(claim(viewer, target.thread, "Review", [ref])).rejects.toThrow();
   expect(Buffer.from(ref.digest)).toEqual(hash(data));
   expect(readFileSync(join(owner.inbox, readdirSync(owner.inbox)[0], "test.bin"))).toEqual(data);
   const path = join(owner.originRoot, "file.bin");

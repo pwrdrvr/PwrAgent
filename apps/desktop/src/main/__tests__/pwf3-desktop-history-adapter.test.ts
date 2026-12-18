@@ -67,3 +67,15 @@ it("cancels even while a provider is unresponsive", async () => {
   controller.abort();
   await expect(result).resolves.toMatchObject({ ok: false, error: { code: E.ERR_CANCELLED } });
 });
+
+it("searches across history segment boundaries without duplicating an item", async () => {
+  const { index, readThread } = setup();
+  const page = response("large");
+  const entry = page.replay.entries[0];
+  if (entry.type !== "message") throw new Error("Expected a message");
+  entry.text = "x".repeat(32766) + "needle";
+  readThread.mockResolvedValue(page);
+  const consume = vi.fn();
+  await searchProjection(index)({ scope: project, query: "needle", limit: 2 }, signal, consume);
+  expect(consume).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ itemId: "large", excerpt: expect.stringContaining("needle") }));
+});

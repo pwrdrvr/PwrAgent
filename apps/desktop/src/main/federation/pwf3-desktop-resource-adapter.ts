@@ -42,8 +42,8 @@ export function createDesktopResourceAdapter(options: Access): Resources {
         if (!("turnId" in selector)) fail();
         const turn = await registry.readThreadTurnReplay({ ...key, turnId: selector.turnId });
         const entry = turn?.entries.find(item => item.id === selector.itemId && item.turn?.id === selector.turnId);
-        if (entry?.type !== "message") fail(E.ERR_RESOURCE_NOT_FOUND);
-        const images = entry.parts?.filter(part => part.type === "image");
+        const images = entry?.type === "message" ? entry.parts?.filter(part => part.type === "image")
+          : entry?.type === "activity" ? entry.details.flatMap(detail => detail.images ?? []) : undefined;
         if (images?.length !== 1) fail(E.ERR_RESOURCE_NOT_FOUND);
         const additionalAllowedRoots = await registry.getThreadTranscriptImageRoots(key);
         check();
@@ -126,5 +126,16 @@ export function desktopTransfers(client: Client, owner: string) {
         throw error;
       }
     },
+  };
+}
+
+// Bind to the authenticated ingress session (the last hop on a route).
+// ResourceRpc checks the original caller, target and one-shot receipt.
+export function desktopThreadFileInput(resources: Pick<ResourceRpc, "threadPrompt">,
+  session: (viewer: string) => Parameters<ResourceRpc["threadPrompt"]>[0] | undefined) {
+  return async ({ authenticatedOrigin }: { authenticatedOrigin: string }, target: ThreadKey, text: string, refs: ResourceRef[]) => {
+    const link = session(authenticatedOrigin);
+    if (!link || refs.some(ref => ref.purpose !== "threadFile")) fail();
+    return [await resources.threadPrompt(link, authenticatedOrigin, target, refs, text)];
   };
 }

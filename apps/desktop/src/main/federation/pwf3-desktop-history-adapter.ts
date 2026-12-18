@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerReadThreadResponse, AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { ReplayCursor, ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { historySegments, type HistorySegment } from "../app-server/pwf3-history-projection";
 import type { NativeHost } from "./pwf3-native-application";
 
@@ -13,7 +14,7 @@ interface Options {
   // resets. Capture both sides of asynchronous provider pagination.
   cursor(thread: ThreadKey): ReplayCursor;
   visible(viewer: string, thread: ThreadKey, projectKey?: string): boolean;
-  projectThreads(viewer: string, projectKey: string, signal: AbortSignal): AsyncIterable<ThreadKey>;
+  projectThreads?(viewer: string, projectKey: string, signal: AbortSignal): AsyncIterable<ThreadKey>;
 }
 
 function segment(entry: AppServerThreadEntry): HistorySegment {
@@ -51,8 +52,17 @@ async function pending<T>(read: Promise<T>, signal: AbortSignal) {
   }
 }
 
+async function* projectMembers(projectKey: string, signal: AbortSignal) {
+  const index = await loadLocalNavigationQueryIndex({ callerReason: "pwf3-navigation", reuseSettledLive: true, signal });
+  for (const row of index.threads) {
+    signal.throwIfAborted();
+    if (!row.federation && row.projectKey === projectKey) yield { backend: row.source, threadId: row.id };
+  }
+}
+
 export function createDesktopHistoryAdapter(options: Options): NonNullable<NativeHost["historySearch"]> {
   return viewer => {
+    if (!viewer) return;
     async function observe(thread: ThreadKey, signal: AbortSignal, projectKey?: string) {
       signal.throwIfAborted();
       const { backend, threadId } = thread;
@@ -63,7 +73,7 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
       const seen = new Set<string>();
       let before: string | undefined;
       do {
-        const page = await pending(options.registry.readThread({
+        const page: AppServerReadThreadResponse = await pending(options.registry.readThread({
           backend, threadId, before, includeTurns: true, includeAccounting: false,
           viewOnly: true, preserveAutomaticArchive: true, countsAsActivity: false,
         }), signal);
@@ -86,14 +96,23 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
           let items = grouped.get(id);
           if (!items) grouped.set(id, items = []);
           items.push(segment(entry));
+          if (entry.type === "activity") {
+            for (const detail of entry.details) {
+              items.push({ role: "tool", origin: detail.kind, itemId: detail.id,
+                offset: 0, content: detail.markdown ?? detail.label });
+            }
+          }
         }
       }
       const positions = new Map<string, number>();
+      const digest = createHash("sha256");
       const turns = Array.from(grouped, ([turnId, items], index) => {
         positions.set(turnId, index);
-        return { turnId, items: historySegments(items) };
+        const turn = { turnId, items: historySegments(items) };
+        digest.update(JSON.stringify(turn));
+        return turn;
       });
-      const snapshotId = createHash("sha256").update(JSON.stringify(turns)).digest("hex");
+      const snapshotId = digest.digest("hex");
       return {
         snapshot, snapshotId, length: turns.length,
         indexOf: (turnId: string) => positions.get(turnId) ?? -1,
@@ -106,20 +125,26 @@ export function createDesktopHistoryAdapter(options: Options): NonNullable<Nativ
       async *index({ scope, query, limit }, signal) {
         signal.throwIfAborted();
         const project = scope.kind === "project" ? scope.projectKey : undefined;
-        const candidates = scope.kind === "thread" ? [scope.thread] : options.projectThreads(viewer, scope.projectKey, signal);
+        const candidates = scope.kind === "thread" ? [scope.thread]
+          : options.projectThreads?.(viewer, scope.projectKey, signal) ?? projectMembers(scope.projectKey, signal);
         const needle = query.toLowerCase();
         for await (const thread of candidates) {
           const view = await observe(thread, signal, project);
           if (!view) continue;
           for (let i = view.length - 1; i >= 0; i--) {
             const { turnId, items } = view.at(i);
+            // Search a complete item, including matches spanning UTF-8
+            // segment boundaries. Return only one excerpt per item.
+            const text = new Map<string, string>();
             for (const { itemId, content } of items) {
-              if (typeof content !== "string") continue;
+              if (typeof content === "string") text.set(itemId, (text.get(itemId) ?? "") + content);
+            }
+            for (const [itemId, content] of text) {
               const start = content.toLowerCase().indexOf(needle);
               if (start < 0) continue;
               signal.throwIfAborted();
               if (!options.visible(viewer, thread, project)) break;
-              const excerpt = content.slice(Math.max(0, start - 128), start + 768);
+              const excerpt = Buffer.from(content.slice(Math.max(0, start - 128), start + 768)).toString("utf8");
               yield { thread: { ...thread }, turnId, itemId, excerpt };
               signal.throwIfAborted();
               if (--limit === 0) return;
