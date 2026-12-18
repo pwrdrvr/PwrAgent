@@ -390,6 +390,55 @@ describe("TranscriptActivity", () => {
       expect(screen.queryByLabelText("Invocation") === null).toBe(ok);
     });
 
+    it.each(["send_message_to_thread", "steer_thread", "read_thread"])(
+      "shows the router failure for a completed %s call",
+      (tool) => {
+        const failure = { code: "not_found", message: "No such worker" };
+        const entry = buildLiveActivityEntry({
+          id: "refusal",
+          details: buildLiveToolDetails({
+            id: "refusal", type: "mcpToolCall", server: "apps", tool, status: "completed",
+            arguments: { backend: "codex", threadId: "worker" },
+            result: {
+              isError: true,
+              structuredContent: failure,
+              content: [{ type: "text", text: JSON.stringify(failure) }],
+            },
+          }),
+        });
+        render(<TranscriptActivity entry={entry} />);
+        expect(claim()).toEqual([]);
+        expect(screen.getByText("Failed")).toBeInTheDocument();
+        expect(screen.getByRole("group", { name: / output$/ })).toHaveTextContent(failure.message);
+      },
+    );
+
+    it("does not reparse a receipt when thread membership changes", () => {
+      const entry = buildLiveActivityEntry({
+        id: "stable",
+        details: buildLiveToolDetails({
+          id: "stable", type: "mcpToolCall", server: "apps", tool: "send_message_to_thread",
+          status: "completed", arguments: { threadId: "worker", prompt: "receipt-marker" },
+          result: { structuredContent: { backend: "codex", threadId: "worker", turnId: "receipt-marker" } },
+        }),
+      });
+      const view = (threads: NavigationThreadSummary[]) => (
+        <ThreadLinkProvider threads={threads} onShowThread={vi.fn()}>
+          <TranscriptActivity entry={entry} />
+        </ThreadLinkProvider>
+      );
+      const parse = vi.spyOn(JSON, "parse");
+      const { rerender } = render(view([]));
+      expect(claim()).toEqual(["Message sent to"]);
+      parse.mockClear();
+      rerender(view([{
+        id: "worker", title: "New worker", titleSource: "explicit", source: "codex",
+        linkedDirectories: [], inbox: { inInbox: true, unread: false },
+      } as NavigationThreadSummary]));
+      expect(screen.getByText("#New worker")).toBeInTheDocument();
+      expect(parse.mock.calls.filter(([text]) => text.includes("receipt-marker"))).toHaveLength(0);
+    });
+
     // The header claims only what the tool result proves: delivery after a
     // start or steer, admission after a queue, nothing yet while it runs, and
     // nothing in the thread row for a refusal (the raw output shows instead).

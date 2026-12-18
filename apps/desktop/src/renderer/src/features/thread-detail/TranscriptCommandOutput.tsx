@@ -83,7 +83,11 @@ type ThreadToolMessage = {
 
 type ThreadToolPresentation = {
   fallbackLabel: string;
-  link?: ResolvedThreadLink;
+  backend?: ThreadLinkSource["backend"];
+  instanceId?: string;
+  messageId?: string;
+  preferredUrl?: string;
+  threadId: string;
   messages: ThreadToolMessage[];
   prompt?: string;
   /** The receiving queue as the call left it: a snapshot, never refreshed. */
@@ -113,12 +117,15 @@ export function TranscriptThreadToolActivity(props: {
 }) {
   const threadLinks = useThreadLinks();
   const presentation = useMemo(
-    () => buildThreadToolPresentation(
-      props.detail,
-      threadLinks,
-      props.threadLinkSource,
-    ),
-    [props.detail, props.threadLinkSource, threadLinks],
+    () => buildThreadToolPresentation(props.detail, props.threadLinkSource?.backend),
+    [props.detail, props.threadLinkSource?.backend],
+  );
+  // Membership changes refresh the link without decoding the transcript again.
+  const link = useMemo(
+    () => presentation && presentation !== "failed"
+      ? resolveReceiptLink(presentation, threadLinks, props.threadLinkSource)
+      : undefined,
+    [presentation, threadLinks, props.threadLinkSource],
   );
   if (presentation === "failed") {
     return <TranscriptCommandOutput {...props} detail={{ ...props.detail, status: "failed" }} />;
@@ -150,10 +157,10 @@ export function TranscriptThreadToolActivity(props: {
           <span className="transcript-activity__chevron" aria-hidden="true" />
           <span className="transcript-thread-tool__action">{actionLabel}</span>
         </button>
-        {presentation.link ? (
+        {link ? (
           <ThreadChip
             fallbackLabel={presentation.fallbackLabel}
-            link={presentation.link}
+            link={link}
             onOpen={threadLinks?.show ?? (() => undefined)}
           />
         ) : (
@@ -450,8 +457,7 @@ function queueBlockerLabel(blocker: unknown, backend: string | undefined): strin
 
 function buildThreadToolPresentation(
   detail: AppServerThreadActivityDetail,
-  threadLinks: ReturnType<typeof useThreadLinks>,
-  threadLinkSource?: ThreadLinkSource,
+  fallbackBackend?: ThreadLinkSource["backend"],
 ): ThreadToolPresentation | "failed" | undefined {
   const command = detail.command;
   if (!command || !isThreadReferenceToolDetail(detail)) {
@@ -460,18 +466,23 @@ function buildThreadToolPresentation(
   const name = command.rawCommand?.trim().toLowerCase();
   const tool = name?.endsWith("read_thread") ? "read_thread"
     : name?.endsWith("steer_thread") ? "steer_thread" : "send_message_to_thread";
-  const args = parseJsonPayload(command.displayCommand);
+  const tone = commandStatusTone(detail);
+  if (tone === "failed") return undefined;
   const output = parseToolResult(command.output);
-  const result = readRecord(output?.read) ?? output;
+  const result = tool === "read_thread" ? readRecord(output?.read) ?? output : output;
   // A send still running keeps this row, so it does not flip from a raw
   // command to a thread chip when it lands; it claims no delivery yet.
   // Refusals, to-do redirects and cancelled calls stay in the generic command
   // view, where the actual tool output remains available.
-  const sending = tool !== "read_thread" && commandStatusTone(detail) === "running";
-  // The tool call completed, but its accepted follow-up already failed.
-  if (tool !== "read_thread" && !sending && result?.turnError) return "failed";
-  if (tool !== "read_thread" && !sending && (commandStatusTone(detail) !== "success" || !result
-    || result.error || result.ok === false || result.redirectedToTodo)) return undefined;
+  const sending = tool !== "read_thread" && tone === "running";
+  // The tool router serializes dispatch failures as { code, message }, even
+  // when the provider reports that the call itself completed.
+  if (tone === "success" && (output?.error || output?.ok === false
+    || (readString(output, "code") && readString(output, "message"))
+    || (tool !== "read_thread" && result?.turnError))) return "failed";
+  if (tool !== "read_thread" && !sending
+    && (tone !== "success" || !result || result.redirectedToTodo)) return undefined;
+  const args = parseJsonPayload(command.displayCommand);
   const queued = !sending && (result?.queueStatus === "queued" || result?.disposition === "queued");
   const backendValue = readString(result, "backend") ?? readString(args, "backend");
   const threadId = readString(result, "threadId") ?? readString(args, "threadId");
@@ -485,25 +496,9 @@ function buildThreadToolPresentation(
   const preferredUrl = tool !== "read_thread"
     ? readString(result, "messageUrl") ?? readString(result, "threadUrl")
     : readString(result, "threadUrl");
-  let link = resolveThreadToolLink(preferredUrl, threadLinks, threadLinkSource);
   const backend = backendValue && isAppServerBackendKind(backendValue)
     ? backendValue
-    : threadLinkSource?.backend;
-  if (!link && threadLinks && backend) {
-    link = threadLinks.resolve({
-      backend,
-      ...(instanceId
-        ? { instanceId }
-        : threadLinkSource
-          ? { instanceId: threadLinkSource.instanceId }
-          : {}),
-      ...(tool !== "read_thread"
-        ? { messageId: readString(result, "messageId") }
-        : {}),
-      threadId,
-    });
-  }
-
+    : fallbackBackend;
   const rawMessages = Array.isArray(result?.messages)
     ? result.messages
     : Array.isArray(result?.entries)
@@ -526,7 +521,11 @@ function buildThreadToolPresentation(
     ...(queued && result ? { queueNote: describeQueueReceipt(result, backend) } : {}),
     ...(sending ? { sending } : {}),
     fallbackLabel: title,
-    link,
+    backend,
+    instanceId,
+    messageId: tool === "read_thread" ? undefined : readString(result, "messageId"),
+    preferredUrl,
+    threadId,
     messages,
     ...(tool !== "read_thread"
       ? {
@@ -537,6 +536,22 @@ function buildThreadToolPresentation(
       : {}),
     tool,
   };
+}
+
+function resolveReceiptLink(
+  receipt: ThreadToolPresentation,
+  threadLinks: ReturnType<typeof useThreadLinks>,
+  source?: ThreadLinkSource,
+): ResolvedThreadLink | undefined {
+  const link = resolveThreadToolLink(receipt.preferredUrl, threadLinks, source);
+  if (link || !threadLinks || !receipt.backend) return link;
+  const instanceId = receipt.instanceId ?? source?.instanceId;
+  return threadLinks.resolve({
+    backend: receipt.backend,
+    ...(instanceId ? { instanceId } : {}),
+    ...(receipt.messageId ? { messageId: receipt.messageId } : {}),
+    threadId: receipt.threadId,
+  });
 }
 
 function resolveThreadToolLink(
